@@ -1,13 +1,5 @@
-import {
-  analyzeLiveScreenCopilot,
-  runOperatorTurn,
-  runOperatorWebSearch,
-} from '../../server/gemini.ts';
-import type {
-  OperatorChecklistItem,
-  OperatorEngineMode,
-  WorkspaceSnapshot,
-} from '../../src/lib/pcControl.ts';
+import { planNextDesktopActions } from '../../server/gemini.ts';
+import type { DesktopChecklistItem, PcEngineMode } from '../../src/lib/pcControl.ts';
 import { formatFriendlyApiError } from '../../src/lib/research.ts';
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -19,15 +11,16 @@ function jsonResponse(payload: unknown, status = 200): Response {
 
 export async function POST(request: Request): Promise<Response> {
   let body: {
-    kind?: unknown;
     instruction?: unknown;
-    query?: unknown;
     screenshotBase64?: unknown;
     screenWidth?: unknown;
     screenHeight?: unknown;
-    executedCount?: unknown;
+    cursorX?: unknown;
+    cursorY?: unknown;
+    executedSteps?: unknown;
+    verifyCompletion?: unknown;
     currentChecklist?: unknown;
-    workspace?: unknown;
+    stuckHint?: unknown;
     history?: unknown;
     engineMode?: unknown;
   };
@@ -38,69 +31,60 @@ export async function POST(request: Request): Promise<Response> {
     return jsonResponse({ error: 'Geçersiz JSON isteği gönderildi.' }, 400);
   }
 
-  const kind = typeof body?.kind === 'string' ? body.kind.trim() : 'operator_turn';
-  const engineMode: OperatorEngineMode =
-    body?.engineMode === 'balanced' ? 'balanced' : 'claude_like';
+  const instruction = typeof body?.instruction === 'string' ? body.instruction.trim() : '';
+  const screenshotBase64 =
+    typeof body?.screenshotBase64 === 'string' ? body.screenshotBase64.trim() : '';
+  const engineMode: PcEngineMode = body?.engineMode === 'fast' ? 'fast' : 'smart';
+
+  if (instruction.length < 2) {
+    return jsonResponse(
+      { error: 'Lütfen ana bilgisayarınızda yapılmasını istediğiniz görevi yazın.' },
+      400
+    );
+  }
+
+  if (!screenshotBase64 || screenshotBase64.length < 32) {
+    return jsonResponse(
+      { error: 'Ana bilgisayarın canlı ekran görüntüsü (screenshotBase64) gerekli.' },
+      400
+    );
+  }
 
   try {
-    if (kind === 'web_search') {
-      const query = typeof body?.query === 'string' ? body.query.trim() : '';
-      if (query.length < 2) {
-        return jsonResponse({ error: 'Lütfen aranacak konuyu yazın.' }, 400);
-      }
-      const result = await runOperatorWebSearch({ query });
-      return jsonResponse(result);
-    }
-
-    const instruction = typeof body?.instruction === 'string' ? body.instruction.trim() : '';
-    if (instruction.length < 2) {
-      return jsonResponse(
-        { error: 'Lütfen yapılmasını istediğiniz görevi kısaca yazın.' },
-        400
-      );
-    }
-
     const history = Array.isArray(body.history)
-      ? body.history.filter((item): item is string => typeof item === 'string').slice(-14)
+      ? body.history.filter((item): item is string => typeof item === 'string').slice(-16)
       : [];
-
-    if (kind === 'screen_copilot') {
-      const screenshotBase64 =
-        typeof body?.screenshotBase64 === 'string' ? body.screenshotBase64.trim() : '';
-      if (!screenshotBase64 || screenshotBase64.length < 32) {
-        return jsonResponse(
-          { error: 'Ekran analizi için paylaşılan ekran görüntüsü gerekli.' },
-          400
-        );
-      }
-      const result = await analyzeLiveScreenCopilot({
-        instruction,
-        screenshotBase64,
-        screenWidth: Number(body.screenWidth) || 1920,
-        screenHeight: Number(body.screenHeight) || 1080,
-        engineMode,
-        history,
-      });
-      return jsonResponse(result);
-    }
-
     const currentChecklist = Array.isArray(body.currentChecklist)
-      ? (body.currentChecklist as OperatorChecklistItem[])
+      ? (body.currentChecklist as DesktopChecklistItem[])
       : [];
-    const workspace =
-      body.workspace && typeof body.workspace === 'object'
-        ? (body.workspace as WorkspaceSnapshot)
-        : undefined;
 
-    const result = await runOperatorTurn({
+    const result = await planNextDesktopActions({
       instruction,
-      engineMode,
-      executedCount: Number(body.executedCount) || 0,
+      screenshotBase64,
+      screenWidth: Number(body.screenWidth) || 1920,
+      screenHeight: Number(body.screenHeight) || 1080,
+      cursorX: typeof body.cursorX === 'number' ? body.cursorX : undefined,
+      cursorY: typeof body.cursorY === 'number' ? body.cursorY : undefined,
+      executedSteps: Number(body.executedSteps) || 0,
+      verifyCompletion: Boolean(body.verifyCompletion),
       currentChecklist,
-      workspace,
+      stuckHint: typeof body.stuckHint === 'string' ? body.stuckHint : undefined,
       history,
+      engineMode,
     });
-    return jsonResponse(result);
+
+    return jsonResponse({
+      action: result.actions[0],
+      actions: result.actions,
+      understoodGoal: result.understoodGoal,
+      observation: result.observation,
+      thought: result.thought,
+      checklist: result.checklist,
+      completedChecklistCount: result.completedChecklistCount,
+      needsVerificationPass: result.needsVerificationPass,
+      engine: result.engine,
+      latencyMs: result.latencyMs,
+    });
   } catch (err) {
     return jsonResponse({ error: formatFriendlyApiError(err) }, 500);
   }

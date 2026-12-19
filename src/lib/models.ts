@@ -43,7 +43,7 @@ export const HELYUME_MODELS: readonly HelyumeModelConfig[] = [
     id: 'helyume-control',
     name: 'RJ-Helyume Control',
     shortLabel: 'Control',
-    description: 'Kurulumsuz Claude-tarzı Çalışma Alanı ve Canlı Ekran Rehberi',
+    description: 'Ana PC’ni Türkçe Q ve canlı ekran doğrulaması ile doğrudan kontrol eder',
     speedNote: 'Otomasyon',
     backendModel: 'gemini-4-hydrogen',
     isPcControl: true,

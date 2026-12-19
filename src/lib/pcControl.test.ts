@@ -4,9 +4,13 @@ import {
   applyOwnerInput,
   checkOwnerRelease,
   clampNormCoord,
-  evaluateSafeMath,
-  sanitizeOperatorAction,
-  sanitizeOperatorActions,
+  generateDesktopAgentPythonScript,
+  generateWindowsOneClickBat,
+  isSafeLocalAgentUrl,
+  normalizedToPixelCoords,
+  sanitizeDesktopAction,
+  sanitizeDesktopActions,
+  shouldConfirmDone,
   type PcOwnerArbitrator,
 } from './pcControl.ts';
 import {
@@ -17,108 +21,145 @@ import {
 } from './models.ts';
 import { POST as pcControlStepPost } from '../../api/pc-control/step.ts';
 
-test('clampNormCoord clamps out-of-range coordinates safely', () => {
+test('isSafeLocalAgentUrl allows loopback ws/wss endpoints only', () => {
+  assert.equal(isSafeLocalAgentUrl('ws://127.0.0.1:8765'), true);
+  assert.equal(isSafeLocalAgentUrl('wss://localhost:8765'), true);
+  assert.equal(isSafeLocalAgentUrl('ws://[::1]:8765'), true);
+  assert.equal(isSafeLocalAgentUrl('ws://evil.example.com:8765'), false);
+  assert.equal(isSafeLocalAgentUrl('http://127.0.0.1:8765'), false);
+  assert.equal(isSafeLocalAgentUrl('not-a-url'), false);
+});
+
+test('clampNormCoord and normalizedToPixelCoords scale 0..1000 cleanly', () => {
   assert.equal(clampNormCoord(-50), 0);
   assert.equal(clampNormCoord(1500), 1000);
   assert.equal(clampNormCoord('abc', 400), 400);
+
+  assert.deepEqual(normalizedToPixelCoords(0, 0, 1920, 1080), { x: 0, y: 0 });
+  assert.deepEqual(normalizedToPixelCoords(1000, 1000, 1920, 1080), { x: 1919, y: 1079 });
+  assert.deepEqual(normalizedToPixelCoords(500, 500, 1920, 1080), { x: 960, y: 540 });
 });
 
-test('sanitizeOperatorAction preserves Turkish Q characters and validates workspace tools', () => {
+test('sanitizeDesktopAction validates Turkish Q UTF-16 chars, single keys, drag and filters invalid keys', () => {
   assert.deepEqual(
-    sanitizeOperatorAction({
-      type: 'write_note',
-      title: 'Günlük Plan',
-      content: 'Merhaba Dünya! çğıİöşü ÇĞÖŞÜ q Q w x @:/',
-      reason: 'Türkçe Q not yaz',
+    sanitizeDesktopAction({ type: 'click', x: 1200, y: -10, reason: 'Butona tıkla' }),
+    { type: 'click', x: 1000, y: 0, reason: 'Butona tıkla' }
+  );
+
+  assert.deepEqual(
+    sanitizeDesktopAction({
+      type: 'type',
+      text: 'Merhaba Dünya! ğüşiöçİĞÜŞÖÇ q Q w x @:/',
+      reason: 'Türkçe Q yaz',
     }),
     {
-      type: 'write_note',
-      title: 'Günlük Plan',
-      content: 'Merhaba Dünya! çğıİöşü ÇĞÖŞÜ q Q w x @:/',
-      append: false,
-      reason: 'Türkçe Q not yaz',
+      type: 'type',
+      text: 'Merhaba Dünya! ğüşiöçİĞÜŞÖÇ q Q w x @:/',
+      reason: 'Türkçe Q yaz',
     }
   );
 
   assert.deepEqual(
-    sanitizeOperatorAction({
-      type: 'web_search',
-      query: 'güncel dolar kuru',
-      reason: 'Web araştırması yap',
-    }),
-    {
-      type: 'web_search',
-      query: 'güncel dolar kuru',
-      reason: 'Web araştırması yap',
-    }
+    sanitizeDesktopAction({ type: 'key', key: 'q', reason: 'Q tuşuna bas' }),
+    { type: 'key', key: 'q', reason: 'Q tuşuna bas' }
   );
 
   assert.deepEqual(
-    sanitizeOperatorAction({
-      type: 'write_code',
-      language: 'javascript',
-      code: 'console.log(2 + 2);',
-      run: true,
-      reason: 'JS kodunu yaz ve çalıştır',
-    }),
-    {
-      type: 'write_code',
-      language: 'javascript',
-      code: 'console.log(2 + 2);',
-      run: true,
-      reason: 'JS kodunu yaz ve çalıştır',
-    }
+    sanitizeDesktopAction({ type: 'key', key: 'ğ', reason: 'Ğ tuşuna bas' }),
+    { type: 'key', key: 'ğ', reason: 'Ğ tuşuna bas' }
   );
 
   assert.deepEqual(
-    sanitizeOperatorAction({
-      type: 'run_calc',
-      expression: '(1200 * 1.2) + 50',
-      reason: 'Hesapla',
-    }),
-    {
-      type: 'run_calc',
-      expression: '(1200 * 1.2) + 50',
-      reason: 'Hesapla',
-    }
+    sanitizeDesktopAction({ type: 'hold_key', key: 'w', ms: 9000, reason: 'İleri yürü' }),
+    { type: 'hold_key', key: 'w', ms: 5000, reason: 'İleri yürü' }
   );
 
-  assert.equal(sanitizeOperatorAction({ type: 'unknown_tool' }).type, 'wait');
+  assert.deepEqual(
+    sanitizeDesktopAction({ type: 'drag', x: 100, y: 200, x2: 800, y2: 900, reason: 'Sürükle' }),
+    { type: 'drag', x: 100, y: 200, x2: 800, y2: 900, reason: 'Sürükle' }
+  );
+
+  assert.deepEqual(
+    sanitizeDesktopAction({ type: 'key', key: 'forbidden_key', reason: 'Tuş bas' }),
+    { type: 'key', key: 'enter', reason: 'Tuş bas' }
+  );
+
+  assert.deepEqual(
+    sanitizeDesktopAction({ type: 'hotkey', keys: ['ctrl', 'badkey', 'l'], reason: 'Adres' }),
+    { type: 'hotkey', keys: ['ctrl', 'l'], reason: 'Adres' }
+  );
+
+  assert.equal(sanitizeDesktopAction({ type: 'unknown_op' }).type, 'wait');
 });
 
-test('sanitizeOperatorActions blocks premature done when allowDone=false or paired with mutating actions', () => {
-  const blockedSingle = sanitizeOperatorActions(
-    [{ type: 'done', summary: 'Bitti', reason: 'Erken bitiş' }],
+test('sanitizeDesktopActions and shouldConfirmDone prevent premature stopping without fresh-screen double verification', () => {
+  const blockedDone = sanitizeDesktopActions(
+    [{ type: 'done', reason: 'Erken bitirme' }],
     { allowDone: false, maxSteps: 3 }
   );
-  assert.equal(blockedSingle.length, 1);
-  assert.notEqual(blockedSingle[0].type, 'done');
+  assert.notEqual(blockedDone[0].type, 'done');
 
-  const strippedBatch = sanitizeOperatorActions(
+  const strippedBatch = sanitizeDesktopActions(
     [
-      { type: 'web_search', query: 'dolar kuru', reason: 'Araştır' },
-      { type: 'done', summary: 'Bitti', reason: 'Erken bitiş' },
+      { type: 'hotkey', keys: ['win'], reason: 'Başlat' },
+      { type: 'type', text: 'Not Defteri', reason: 'Yaz' },
+      { type: 'done', reason: 'Erken bitiş' },
     ],
     { allowDone: true, maxSteps: 3 }
   );
-  assert.equal(strippedBatch.length, 1);
-  assert.equal(strippedBatch[0].type, 'web_search');
+  assert.equal(strippedBatch.length, 2);
+  assert.equal(strippedBatch.some((a) => a.type === 'done'), false);
 
-  const allowedDone = sanitizeOperatorActions(
-    [{ type: 'done', summary: 'Tüm adımlar tamamlandı', reason: 'Doğrulandı' }],
-    { allowDone: true, maxSteps: 3 }
+  // Turn 0 cannot finish
+  assert.deepEqual(
+    shouldConfirmDone({
+      executedSteps: 0,
+      checklistCount: 2,
+      completedChecklistCount: 2,
+      verifyCompletion: false,
+      actions: [{ type: 'done', reason: 'Tamamlandı' }],
+    }),
+    { canFinishNow: false, needsVerificationPass: false }
   );
-  assert.equal(allowedDone[0].type, 'done');
+
+  // Incomplete checklist cannot finish
+  assert.deepEqual(
+    shouldConfirmDone({
+      executedSteps: 3,
+      checklistCount: 3,
+      completedChecklistCount: 2,
+      verifyCompletion: true,
+      actions: [{ type: 'done', reason: 'Tamamlandı' }],
+    }),
+    { canFinishNow: false, needsVerificationPass: false }
+  );
+
+  // First completion trigger requires fresh-screen verify pass
+  assert.deepEqual(
+    shouldConfirmDone({
+      executedSteps: 4,
+      checklistCount: 2,
+      completedChecklistCount: 2,
+      verifyCompletion: false,
+      actions: [{ type: 'done', reason: 'Tamamlandı' }],
+    }),
+    { canFinishNow: false, needsVerificationPass: true }
+  );
+
+  // Confirmed only when verifyCompletion=true and checklist complete
+  assert.deepEqual(
+    shouldConfirmDone({
+      executedSteps: 4,
+      checklistCount: 2,
+      completedChecklistCount: 2,
+      verifyCompletion: true,
+      actions: [{ type: 'done', reason: 'Tamamlandı', evidence: 'Sayfa yüklendi' }],
+    }),
+    { canFinishNow: true, needsVerificationPass: false }
+  );
 });
 
-test('evaluateSafeMath handles arithmetic cleanly and blocks unsafe strings', () => {
-  assert.deepEqual(evaluateSafeMath('(2450 * 1.2) + 380'), { ok: true, result: '3320' });
-  assert.deepEqual(evaluateSafeMath('10,5 × 2'), { ok: true, result: '21' });
-  assert.equal(evaluateSafeMath('process.exit(1)').ok, false);
-  assert.equal(evaluateSafeMath('alert(1)').ok, false);
-});
-
-test('owner arbitrator yields immediately on mouse move and releases after delay', () => {
+test('owner arbitrator yields immediately on input and releases after delay', () => {
   let state: PcOwnerArbitrator = {
     ownerOverride: false,
     resumeAtMs: null,
@@ -129,16 +170,35 @@ test('owner arbitrator yields immediately on mouse move and releases after delay
   assert.equal(state.ownerOverride, true);
   assert.equal(state.resumeAtMs, 3500);
 
-  state = applyOwnerInput(state, 2000);
-  assert.equal(state.resumeAtMs, 4500);
-
-  assert.equal(checkOwnerRelease(state, 4499).ownerOverride, true);
-  const released = checkOwnerRelease(state, 4500);
+  assert.equal(checkOwnerRelease(state, 3499).ownerOverride, true);
+  const released = checkOwnerRelease(state, 3500);
   assert.equal(released.ownerOverride, false);
   assert.equal(released.resumeAtMs, null);
 });
 
-test('POST /api/pc-control/step validates JSON, operator instruction, web_search query, and screen_copilot image', async () => {
+test('generated Python v4.0 agent and 1-click Windows .bat bridge enforce DPI awareness, UTF-16 Turkish Q, and security', () => {
+  const script = generateDesktopAgentPythonScript(4);
+  assert.ok(script.includes('HOST = "127.0.0.1"'));
+  assert.ok(script.includes('PAIRING_TOKEN = secrets.token_hex(6)'));
+  assert.ok(script.includes('SetProcessDpiAwareness(2)'));
+  assert.ok(script.includes('utf-16-le'));
+  assert.ok(script.includes('KEYBOARD_LAYOUT = "tr-q"'));
+  assert.ok(script.includes('KEYEVENTF_UNICODE'));
+  assert.ok(script.includes('1440, 810'));
+  assert.ok(script.includes('ai_acting_until'));
+  assert.ok(script.includes('async def handler(ws, _path=None):'));
+
+  const bat = generateWindowsOneClickBat(2.5);
+  assert.ok(bat.includes('@echo off'));
+  assert.ok(bat.includes('websockets pyautogui pynput mss pillow'));
+  assert.ok(bat.includes('FromBase64String'));
+  assert.ok(bat.includes('LOCALAPPDATA'));
+  assert.ok(bat.includes("GetFolderPath('Desktop')"));
+  assert.ok(bat.includes('RJ-Helyume PC.lnk'));
+  assert.ok(bat.includes('helyume_pc_agent.py'));
+});
+
+test('POST /api/pc-control/step validates JSON, instruction length and screenshot', async () => {
   const badJson = await pcControlStepPost(
     new Request('http://localhost/api/pc-control/step', { method: 'POST', body: '{bad' })
   );
@@ -148,25 +208,16 @@ test('POST /api/pc-control/step validates JSON, operator instruction, web_search
     new Request('http://localhost/api/pc-control/step', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'operator_turn', instruction: 'a' }),
+      body: JSON.stringify({ instruction: 'a', screenshotBase64: 'x'.repeat(64) }),
     })
   );
   assert.equal(shortInstruction.status, 400);
-
-  const shortQuery = await pcControlStepPost(
-    new Request('http://localhost/api/pc-control/step', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'web_search', query: 'x' }),
-    })
-  );
-  assert.equal(shortQuery.status, 400);
 
   const missingShot = await pcControlStepPost(
     new Request('http://localhost/api/pc-control/step', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'screen_copilot', instruction: 'Tarayıcıyı aç' }),
+      body: JSON.stringify({ instruction: 'Chrome tarayıcısını aç' }),
     })
   );
   assert.equal(missingShot.status, 400);
