@@ -55,6 +55,11 @@ test('sanitizeDesktopAction validates Turkish Q chars, Q key, hold_key, drag and
   );
 
   assert.deepEqual(
+    sanitizeDesktopAction({ type: 'key', key: 'ğ', reason: 'Ğ tuşuna bas' }),
+    { type: 'key', key: 'ğ', reason: 'Ğ tuşuna bas' }
+  );
+
+  assert.deepEqual(
     sanitizeDesktopAction({ type: 'hold_key', key: 'w', ms: 9000, reason: 'İleri yürü' }),
     { type: 'hold_key', key: 'w', ms: 5000, reason: 'İleri yürü' }
   );
@@ -80,27 +85,29 @@ test('sanitizeDesktopAction validates Turkish Q chars, Q key, hold_key, drag and
   );
 
   assert.deepEqual(
-    sanitizeDesktopAction({ type: 'done', reason: 'Görev bitti' }),
-    { type: 'done', reason: 'Görev bitti' }
+    sanitizeDesktopAction({ type: 'done', reason: 'Görev bitti', evidence: 'Pencere açık' }),
+    { type: 'done', reason: 'Görev bitti', evidence: 'Pencere açık' }
   );
 
   assert.equal(sanitizeDesktopAction({ type: 'unknown_op' }).type, 'wait');
 });
 
-test('sanitizeDesktopActions caps batched steps cleanly', () => {
+test('sanitizeDesktopActions caps batches and strips premature done when combined with actions', () => {
   const batch = sanitizeDesktopActions(
     [
       { type: 'hotkey', keys: ['win'], reason: 'Başlat' },
       { type: 'type', text: 'Not Defteri', reason: 'Yaz' },
-      { type: 'key', key: 'enter', reason: 'Aç' },
-      { type: 'key', key: 'q', reason: 'Fazla adım' },
+      { type: 'done', reason: 'Erken bitirme denemesi' },
     ],
     3
   );
-  assert.equal(batch.length, 3);
+  assert.equal(batch.length, 2);
   assert.equal(batch[0].type, 'hotkey');
   assert.equal(batch[1].text, 'Not Defteri');
-  assert.equal(batch[2].key, 'enter');
+
+  const doneOnly = sanitizeDesktopActions([{ type: 'done', reason: 'Tamamlandı' }], 3);
+  assert.equal(doneOnly.length, 1);
+  assert.equal(doneOnly[0].type, 'done');
 });
 
 test('owner arbitrator yields immediately on mouse move and releases after delay', () => {
@@ -123,7 +130,7 @@ test('owner arbitrator yields immediately on mouse move and releases after delay
   assert.equal(released.resumeAtMs, null);
 });
 
-test('generated Python v2.0 desktop agent enforces security, Turkish Q clipboard typing, Q key, and fast capture', () => {
+test('generated Python v3.0 desktop agent enforces security, Win32 SendInput Unicode Turkish Q, and 1280x720 capture', () => {
   const script = generateDesktopAgentPythonScript(4);
   assert.ok(script.includes('HOST = "127.0.0.1"'));
   assert.ok(script.includes('PAIRING_TOKEN = secrets.token_hex(6)'));
@@ -131,10 +138,11 @@ test('generated Python v2.0 desktop agent enforces security, Turkish Q clipboard
   assert.ok(script.includes('RESUME_DELAY_SEC = 4'));
   assert.ok(script.includes('secrets.compare_digest'));
   assert.ok(script.includes('KEYBOARD_LAYOUT = "tr-q"'));
-  assert.ok(script.includes('type_turkish_q_text'));
-  assert.ok(script.includes('pyperclip'));
+  assert.ok(script.includes('KEYEVENTF_UNICODE'));
+  assert.ok(script.includes('send_unicode_text_win32'));
+  assert.ok(script.includes('1280, 720'));
+  assert.ok(script.includes('"cursorX"'));
   assert.ok(script.includes('"q"'));
-  assert.ok(script.includes('1024, 576'));
   assert.ok(script.includes('hold_key'));
   assert.ok(script.includes('drag'));
 });

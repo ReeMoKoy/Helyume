@@ -24,9 +24,9 @@ export interface DesktopAction {
   x2?: number;
   /** Normalized end vertical coordinate in [0, 1000] for drag */
   y2?: number;
-  /** Text to type on keyboard (supports full Turkish Q chars via clipboard paste) */
+  /** Text to type on keyboard (native Windows SendInput Unicode for full Turkish Q) */
   text?: string;
-  /** Single key name (a-z incl. q, 0-9, enter, tab, escape, etc.) */
+  /** Single key name (a-z incl. q, Turkish Q chars, 0-9, enter, tab, escape, etc.) */
   key?: string;
   /** Key combination (e.g. ['ctrl', 'l']) */
   keys?: string[];
@@ -34,6 +34,8 @@ export interface DesktopAction {
   dy?: number;
   /** Wait or key-hold duration in milliseconds */
   ms?: number;
+  /** Visual proof observed on screenshot when returning done */
+  evidence?: string;
   /** Short Turkish description of what RJ-Helyume is doing */
   reason: string;
 }
@@ -59,7 +61,7 @@ export const DEFAULT_AGENT_WS_URL = 'ws://127.0.0.1:8765';
 export const DEFAULT_OWNER_RESUME_DELAY_SEC = 2.5;
 export const STEP_LIMIT_OPTIONS = [40, 80, 150] as const;
 export const DEFAULT_STEP_LIMIT = 80;
-export const DESKTOP_AGENT_VERSION = '2.0';
+export const DESKTOP_AGENT_VERSION = '3.0';
 
 const ALLOWED_ACTION_TYPES = new Set<DesktopActionType>([
   'click',
@@ -117,11 +119,12 @@ const ALLOWED_KEYS = new Set([
   'f10',
   'f11',
   'f12',
-  // Full alphabet including Q, W, X and WASD/game keys
-  'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
-  'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
-  // Digits
+  // Full alphabet including Q, W, X and Turkish Q characters
+  'a', 'b', 'c', 'ç', 'd', 'e', 'f', 'g', 'ğ', 'h', 'i', 'ı', 'j', 'k', 'l', 'm',
+  'n', 'o', 'ö', 'p', 'q', 'r', 's', 'ş', 't', 'u', 'ü', 'v', 'w', 'x', 'y', 'z',
+  // Common punctuation & digits
   '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+  '.', ',', '/', '-',
 ]);
 
 export function isSafeLocalAgentUrl(rawUrl: string): boolean {
@@ -158,7 +161,7 @@ export function normalizedToPixelCoords(
 
 export function sanitizeDesktopAction(raw: unknown): DesktopAction {
   if (!raw || typeof raw !== 'object') {
-    return { type: 'wait', ms: 400, reason: 'Ekran analiz ediliyor' };
+    return { type: 'wait', ms: 450, reason: 'Ekran analiz ediliyor' };
   }
   const rec = raw as Record<string, unknown>;
   const rawType = typeof rec.type === 'string' ? rec.type.trim().toLowerCase() : 'wait';
@@ -199,7 +202,8 @@ export function sanitizeDesktopAction(raw: unknown): DesktopAction {
   }
 
   if (type === 'key') {
-    const key = typeof rec.key === 'string' ? rec.key.trim().toLowerCase() : 'enter';
+    const key =
+      typeof rec.key === 'string' ? rec.key.trim().toLocaleLowerCase('tr-TR') : 'enter';
     return {
       type,
       key: ALLOWED_KEYS.has(key) ? key : 'enter',
@@ -239,7 +243,15 @@ export function sanitizeDesktopAction(raw: unknown): DesktopAction {
   }
 
   if (type === 'done') {
-    return { type: 'done', reason };
+    const evidence =
+      typeof rec.evidence === 'string' && rec.evidence.trim()
+        ? rec.evidence.trim().slice(0, 180)
+        : undefined;
+    return {
+      type: 'done',
+      reason,
+      ...(evidence ? { evidence } : {}),
+    };
   }
 
   const rawMs = typeof rec.ms === 'number' ? rec.ms : Number(rec.ms);
@@ -247,13 +259,19 @@ export function sanitizeDesktopAction(raw: unknown): DesktopAction {
   return { type: 'wait', ms, reason };
 }
 
-export function sanitizeDesktopActions(raw: unknown, maxSteps = 4): DesktopAction[] {
+export function sanitizeDesktopActions(raw: unknown, maxSteps = 3): DesktopAction[] {
   const cap = Math.max(1, Math.min(4, maxSteps));
   if (Array.isArray(raw)) {
-    const list = raw
-      .slice(0, cap)
-      .map((item) => sanitizeDesktopAction(item));
-    if (list.length > 0) return list;
+    const sanitized = raw.slice(0, cap).map((item) => sanitizeDesktopAction(item));
+    // Never execute mutating actions and claim "done" in the same turn without checking the resulting screen!
+    if (sanitized.length > 1) {
+      const withoutPrematureDone = sanitized.filter((a) => a.type !== 'done');
+      if (withoutPrematureDone.length > 0) {
+        return withoutPrematureDone;
+      }
+      return [sanitized[0]];
+    }
+    if (sanitized.length > 0) return sanitized;
   }
   if (raw && typeof raw === 'object') {
     return [sanitizeDesktopAction(raw)];
@@ -296,20 +314,20 @@ export function checkOwnerRelease(
 export function generateDesktopAgentPythonScript(resumeDelaySec = 2.5): string {
   const safeDelay = Math.max(1, Math.min(10, Number(resumeDelaySec) || 2.5));
   return `"""
-RJ-Helyume Ana PC Kontrol Ajani v${DESKTOP_AGENT_VERSION} (Hizli + Turkce Q Klavye)
+RJ-Helyume Ana PC Kontrol Ajani v${DESKTOP_AGENT_VERSION} (Gercek Turkce Q Unicode + Hizli Goruntu)
 
 Kurulum (bir kez):
-  py -m pip install websockets pyautogui pynput mss pillow pyperclip
+  py -m pip install websockets pyautogui pynput mss pillow
 
 Calistirma:
   py Downloads\\rj_helyume_desktop_agent.py
 
 Yenilikler (v${DESKTOP_AGENT_VERSION}):
-  - Tam Turkce Q klavye destegi (c, g, i, I, o, s, u, Q, W, X, @, /, :, ?, !)
-    pano yapistirma ile aninda ve hatasiz yazilir.
-  - Hizli ekran goruntusu (1024x576 JPEG) ve hizli fare tepkisi.
-  - Coklu adim (batch) destegi: Tek Gemini yanitinda 1-3 adim arka arkaya.
-  - hold_key (tusa basili tutma) ve drag (surukleme) destegi.
+  - Ek paket gerekmeden Windows Win32 SendInput (KEYEVENTF_UNICODE) ile
+    %100 gercek Turkce Q klavye destegi: c, g, i, I, o, s, u, Q, W, X, @, /, :, ?, !
+    tarayici, oyun, Windows arama ve tum uygulamalarda birebir yazilir.
+  - Yuksek netlikte 1280x720 hizli ekran goruntusu + canli imlec konumu bildirimi.
+  - Tek adimda 1-3 eylem zinciri, hold_key ve drag destegi.
 
 Guvenlik:
   - Yalnizca 127.0.0.1 (bu bilgisayar) uzerinden dinler.
@@ -320,6 +338,7 @@ Guvenlik:
 
 import asyncio
 import base64
+import ctypes
 import io
 import json
 import secrets
@@ -363,7 +382,100 @@ ALLOWED_KEYS = {
     "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
     "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    ".", ",", "/", "-",
 }
+TURKISH_SINGLE_CHARS = set("çğıİöşüÇĞÖŞÜ.,/-@:")
+
+
+# --- Native Windows SendInput Unicode Keyboard (100% Turkish Q safe) ---
+if sys.platform == "win32":
+    INPUT_KEYBOARD = 1
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_UNICODE = 0x0004
+    ULONG_PTR = ctypes.c_size_t
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", ctypes.c_long),
+            ("dy", ctypes.c_long),
+            ("mouseData", ctypes.c_uint32),
+            ("dwFlags", ctypes.c_uint32),
+            ("time", ctypes.c_uint32),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", ctypes.c_uint16),
+            ("wScan", ctypes.c_uint16),
+            ("dwFlags", ctypes.c_uint32),
+            ("time", ctypes.c_uint32),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [
+            ("uMsg", ctypes.c_uint32),
+            ("wParamL", ctypes.c_uint16),
+            ("wParamH", ctypes.c_uint16),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [
+            ("mi", _MOUSEINPUT),
+            ("ki", _KEYBDINPUT),
+            ("hi", _HARDWAREINPUT),
+        ]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_uint32),
+            ("union", _INPUT_UNION),
+        ]
+
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _user32.SendInput.argtypes = (ctypes.c_uint, ctypes.POINTER(_INPUT), ctypes.c_int)
+    _user32.SendInput.restype = ctypes.c_uint
+
+    def _send_unicode_utf16_unit(unit):
+        down = _INPUT(
+            type=INPUT_KEYBOARD,
+            union=_INPUT_UNION(
+                ki=_KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+            ),
+        )
+        up = _INPUT(
+            type=INPUT_KEYBOARD,
+            union=_INPUT_UNION(
+                ki=_KEYBDINPUT(
+                    wVk=0,
+                    wScan=unit,
+                    dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time=0,
+                    dwExtraInfo=0,
+                )
+            ),
+        )
+        arr = (_INPUT * 2)(down, up)
+        sent = _user32.SendInput(2, arr, ctypes.sizeof(_INPUT))
+        return sent == 2
+
+    def send_unicode_text_win32(text):
+        cleaned = text.replace("\\r\\n", "\\n").replace("\\r", "\\n")
+        for ch in cleaned:
+            if ch == "\\n":
+                pyautogui.press("enter")
+            elif ch == "\\t":
+                pyautogui.press("tab")
+            else:
+                raw_utf16 = ch.encode("utf-16-le")
+                for offset in range(0, len(raw_utf16), 2):
+                    unit = int.from_bytes(raw_utf16[offset : offset + 2], "little")
+                    _send_unicode_utf16_unit(unit)
+            time.sleep(0.004)
+else:
+    def send_unicode_text_win32(text):
+        raise RuntimeError("Non-Windows platform")
 
 
 def on_mouse_move(x, y):
@@ -386,9 +498,16 @@ def get_owner_remaining():
 
 
 def type_turkish_q_text(text):
-    """Turkce Q karakterlerini (c, g, i, I, o, s, u, Q, @, /, :) pano ile aninda yazar."""
+    """Turkce Q karakterlerini Windows SendInput Unicode ile birebir yazar."""
     if not text:
         return
+    if sys.platform == "win32":
+        try:
+            send_unicode_text_win32(text)
+            time.sleep(0.04)
+            return
+        except Exception:
+            pass
     if pyperclip is not None:
         prev = None
         try:
@@ -397,10 +516,10 @@ def type_turkish_q_text(text):
             prev = None
         try:
             pyperclip.copy(text)
-            time.sleep(0.025)
+            time.sleep(0.03)
             paste_mod = "command" if sys.platform == "darwin" else "ctrl"
             pyautogui.hotkey(paste_mod, "v")
-            time.sleep(0.045)
+            time.sleep(0.05)
             return
         except Exception:
             pass
@@ -422,15 +541,20 @@ def capture_screen_payload():
         raw = sct.grab(monitor)
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         orig_w, orig_h = img.size
-        img.thumbnail((1024, 576))
+        img.thumbnail((1280, 720))
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=52)
+        img.save(buf, format="JPEG", quality=64)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        cx, cy = pyautogui.position()
+        norm_cx = max(0, min(1000, int((cx / max(1, orig_w - 1)) * 1000)))
+        norm_cy = max(0, min(1000, int((cy / max(1, orig_h - 1)) * 1000)))
         return {
             "type": "screenshot",
             "imageBase64": b64,
             "width": orig_w,
             "height": orig_h,
+            "cursorX": norm_cx,
+            "cursorY": norm_cy,
         }
 
 
@@ -476,9 +600,12 @@ def execute_os_action(action):
             if text:
                 type_turkish_q_text(text)
         elif atype == "key":
-            k = str(action.get("key", "enter")).lower()
-            if k in ALLOWED_KEYS:
-                pyautogui.press(k)
+            raw_k = str(action.get("key", "enter")).strip()
+            low_k = raw_k.lower()
+            if len(raw_k) == 1 and (raw_k in TURKISH_SINGLE_CHARS or low_k in ALLOWED_KEYS) and sys.platform == "win32":
+                type_turkish_q_text(raw_k)
+            elif low_k in ALLOWED_KEYS:
+                pyautogui.press(low_k)
         elif atype == "hold_key":
             k = str(action.get("key", "w")).lower()
             ms = max(100, min(5000, int(action.get("ms", 600))))
@@ -499,7 +626,7 @@ def execute_os_action(action):
             ms = max(150, min(4000, int(action.get("ms", 500))))
             time.sleep(ms / 1000.0)
     finally:
-        time.sleep(0.025)
+        time.sleep(0.03)
         ai_busy = False
 
 
@@ -520,7 +647,7 @@ async def handle_client(ws):
             return
         authenticated = True
         screen_w, screen_h = pyautogui.size()
-        print(f"[+] Eslestirme BASARILI! v{AGENT_VERSION} Turkce Q hazir ({screen_w}x{screen_h}).")
+        print(f"[+] Eslestirme BASARILI! v{AGENT_VERSION} Win32 Turkce Q hazir ({screen_w}x{screen_h}).")
         await ws.send(json.dumps({
             "type": "ready",
             "version": AGENT_VERSION,
@@ -608,15 +735,15 @@ async def handle_client(ws):
 async def main():
     listener = mouse.Listener(on_move=on_mouse_move)
     listener.start()
-    print("=" * 58)
+    print("=" * 60)
     print(f"  RJ-Helyume Ana PC Kontrol Ajani v{AGENT_VERSION}")
-    print(f"  Klavye          : Turkce Q (pano yapistirma aktif)")
+    print("  Klavye          : Turkce Q (Win32 SendInput Unicode)")
     print(f"  Adres           : ws://{HOST}:{PORT}")
     print(f"  Eslestirme Kodu : {PAIRING_TOKEN}")
     print(f"  Birakma Suresi  : {RESUME_DELAY_SEC} sn")
     print("  Fareyi oynattigin anda RJ-Helyume durur.")
     print("  Acil durdurma: Fareyi sol-ust koseye gotur veya Ctrl+C.")
-    print("=" * 58)
+    print("=" * 60)
     try:
         async with websockets.serve(handle_client, HOST, PORT, max_size=8 * 1024 * 1024):
             await asyncio.Future()

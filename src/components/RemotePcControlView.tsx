@@ -38,7 +38,7 @@ import {
   sanitizeDesktopActions,
 } from '../lib/pcControl';
 
-const INSTALL_CMD = 'py -m pip install websockets pyautogui pynput mss pillow pyperclip';
+const INSTALL_CMD = 'py -m pip install websockets pyautogui pynput mss pillow';
 const DELAY_OPTIONS = [1.5, 2.5, 4] as const;
 
 const QUICK_COMMANDS = [
@@ -67,7 +67,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
   const [wsUrl, setWsUrl] = useState(DEFAULT_AGENT_WS_URL);
   const [pairingToken, setPairingToken] = useState('');
   const [resumeDelaySec, setResumeDelaySec] = useState<number>(DEFAULT_OWNER_RESUME_DELAY_SEC);
-  const [engineMode, setEngineMode] = useState<PcEngineMode>('fast');
+  const [engineMode, setEngineMode] = useState<PcEngineMode>('smart');
   const [stepLimit, setStepLimit] = useState<number>(DEFAULT_STEP_LIMIT);
   const [mode, setMode] = useState<PcControlMode>('disconnected');
   const [agentConnected, setAgentConnected] = useState(false);
@@ -105,6 +105,8 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
     imageBase64: string;
     width: number;
     height: number;
+    cursorX?: number;
+    cursorY?: number;
   }) => void) | null>(null);
   const captureRejecterRef = useRef<((err: Error) => void) | null>(null);
   const actionResolverRef = useRef<((status: 'done' | 'deferred') => void) | null>(null);
@@ -245,6 +247,8 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
     imageBase64: string;
     width: number;
     height: number;
+    cursorX?: number;
+    cursorY?: number;
   }> => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -405,11 +409,13 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
         const imageBase64 = typeof msg.imageBase64 === 'string' ? msg.imageBase64 : '';
         const width = Number(msg.width) || screenSizeRef.current.width;
         const height = Number(msg.height) || screenSizeRef.current.height;
+        const cursorX = typeof msg.cursorX === 'number' ? msg.cursorX : undefined;
+        const cursorY = typeof msg.cursorY === 'number' ? msg.cursorY : undefined;
         if (imageBase64) {
           setScreenshotBase64(imageBase64);
           setScreenSize({ width, height });
           if (captureResolverRef.current) {
-            captureResolverRef.current({ imageBase64, width, height });
+            captureResolverRef.current({ imageBase64, width, height, cursorX, cursorY });
           }
         }
       } else if (mtype === 'owner_override') {
@@ -528,6 +534,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
 
     try {
       let executedSteps = 0;
+      let pendingDoneVerify = false;
       const maxSteps = stepLimitRef.current;
 
       while (executedSteps < maxSteps) {
@@ -546,7 +553,11 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             screenshotBase64: frame.imageBase64,
             screenWidth: frame.width,
             screenHeight: frame.height,
-            history: historyRef.current.slice(-10),
+            cursorX: frame.cursorX,
+            cursorY: frame.cursorY,
+            executedSteps,
+            verifyCompletion: pendingDoneVerify,
+            history: historyRef.current.slice(-14),
             engineMode: engineModeRef.current,
           }),
         });
@@ -555,6 +566,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
         const data = (await resp.json()) as {
           action?: unknown;
           actions?: unknown;
+          observation?: string;
           engine?: string;
           latencyMs?: number;
           error?: string;
@@ -564,29 +576,52 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
         }
 
         const batch = sanitizeDesktopActions(data.actions ?? data.action, 3);
-        const engineLabel = data.engine === 'gemini-helium' ? 'Helium' : 'Flash Lite';
+        const engineLabel =
+          data.engine === 'gemini-helium'
+            ? 'Helium'
+            : data.engine === 'gemini-4-hydrogen'
+              ? 'Hydrogen'
+              : 'Flash Lite';
         const metaLabel =
           typeof data.latencyMs === 'number'
             ? `${engineLabel} · ${(data.latencyMs / 1000).toFixed(1)} sn`
             : engineLabel;
 
         let lastActionType: DesktopAction['type'] = 'wait';
+        let lastKey: string | undefined;
         let wasDeferred = false;
 
         for (let i = 0; i < batch.length; i += 1) {
           const action = batch[i];
           if (action.type === 'done') {
+            if (!pendingDoneVerify) {
+              // First time Gemini claims completion: wait briefly and double-check on a fresh screenshot
+              pendingDoneVerify = true;
+              appendLog(
+                'info',
+                `Doğrulanıyor: ${action.evidence || action.reason || 'Ekran durumu kontrol ediliyor...'}`,
+                metaLabel
+              );
+              await new Promise((resolve) => window.setTimeout(resolve, 650));
+              break;
+            }
             setLastPointer(null);
             setMode('completed');
-            appendLog('done', action.reason || 'Görev tamamlandı.', i === 0 ? metaLabel : undefined);
+            appendLog(
+              'done',
+              action.reason || 'Görev doğrulandı ve tamamlandı.',
+              i === 0 ? metaLabel : undefined
+            );
             return;
           }
 
+          pendingDoneVerify = false;
           if (!(await waitWhileBlocked(token))) return;
 
           executedSteps += 1;
           setStepCount(executedSteps);
           lastActionType = action.type;
+          lastKey = action.key;
 
           if (typeof action.x === 'number' && typeof action.y === 'number') {
             setLastPointer({ x: action.x, y: action.y, label: action.reason });
@@ -603,9 +638,17 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             break;
           }
 
+          const actionTarget = action.text
+            ? `("${action.text.slice(0, 40)}")`
+            : action.key
+              ? `(${action.key})`
+              : typeof action.x === 'number' && typeof action.y === 'number'
+                ? `(${action.x},${action.y})`
+                : '';
+
           historyRef.current = [
-            ...historyRef.current.slice(-9),
-            `${action.type}${action.text ? `("${action.text.slice(0, 40)}")` : action.key ? `(${action.key})` : ''}: ${action.reason}`,
+            ...historyRef.current.slice(-13),
+            `${action.type}${actionTarget}: ${action.reason}`,
           ];
 
           if (executedSteps >= maxSteps) break;
@@ -613,7 +656,14 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
 
         if (wasDeferred) continue;
 
-        const settleMs = lastActionType === 'wait' ? 60 : 180;
+        const settleMs =
+          lastActionType === 'wait'
+            ? 80
+            : lastActionType === 'hotkey' ||
+                lastActionType === 'double_click' ||
+                (lastActionType === 'key' && lastKey === 'enter')
+              ? 750
+              : 280;
         await new Promise((resolve) => window.setTimeout(resolve, settleMs));
       }
 

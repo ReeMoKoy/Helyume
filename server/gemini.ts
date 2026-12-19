@@ -568,49 +568,65 @@ export async function planNextDesktopActions(params: {
   screenshotBase64: string;
   screenWidth: number;
   screenHeight: number;
+  cursorX?: number;
+  cursorY?: number;
+  executedSteps?: number;
+  verifyCompletion?: boolean;
   history: string[];
   engineMode?: PcEngineMode;
 }): Promise<{
   actions: DesktopAction[];
+  observation?: string;
   engine: string;
   latencyMs: number;
 }> {
   const startedAt = Date.now();
-  const cleaned = params.instruction.trim().slice(0, 600);
+  const cleaned = params.instruction.trim().slice(0, 700);
   const ai = getAiClient();
   const base64 = params.screenshotBase64.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
-  const mode: PcEngineMode = params.engineMode === 'smart' ? 'smart' : 'fast';
+  const mode: PcEngineMode = params.engineMode === 'fast' ? 'fast' : 'smart';
+  const executedSteps = Math.max(0, Math.round(Number(params.executedSteps) || 0));
 
   const historyText =
     params.history.length > 0
-      ? `Önceki adımlar:\n${params.history.map((h, i) => `${i + 1}. ${h}`).join('\n')}`
-      : 'Henüz adım uygulanmadı.';
+      ? `Şimdiye kadar uygulanan adımlar:\n${params.history.map((h, i) => `${i + 1}. ${h}`).join('\n')}`
+      : 'Henüz hiçbir adım uygulanmadı.';
+
+  const cursorText =
+    typeof params.cursorX === 'number' && typeof params.cursorY === 'number'
+      ? `Mevcut fare konumu: (${Math.round(params.cursorX)}, ${Math.round(params.cursorY)}) [0..1000]`
+      : '';
+
+  const verifyNotice = params.verifyCompletion
+    ? 'ÖNEMLİ DOĞRULAMA: Önceki turda görevin bittiğini söyledin. Şimdi bu YENİ ekran görüntüsünü dikkatle incele; kullanıcının istediği TÜM aşamalar gerçekten ekranda tamamlandıysa done ver, aksi halde eksik kalan sonraki adımları hemen üret!'
+    : '';
 
   const systemInstruction = [
-    'Sen RJ-Helyume Control adlı ultra hızlı ve isabetli gerçek masaüstü (Computer Use) ajanısın.',
-    'Kullanıcının Windows ana PC ekranının canlı görüntüsüne bakarak görevi ilerletmek için 1 ile 3 arası ardışık somut işletim sistemi eylemi döndür.',
-    'Önemli hız kuralı: Bir sonraki adım kesin belliyse TEK yanıtta zincirle! Örnekler:',
-    '- Uygulama açmak için masaüstü simgesi aramak yerine: [{"type":"hotkey","keys":["win"],"reason":"Başlat menüsünü aç"},{"type":"type","text":"not defteri","reason":"Uygulama adını yaz"},{"type":"key","key":"enter","reason":"Uygulamayı başlat"}]',
-    '- Tarayıcıda site açmak için: [{"type":"hotkey","keys":["ctrl","l"],"reason":"Adres çubuğuna odaklan"},{"type":"type","text":"https://youtube.com","reason":"Adresi yaz"},{"type":"key","key":"enter","reason":"Sayfaya git"}]',
-    '- Metin kutusuna yazmak için: click(x,y) -> type("Türkçe metin") -> key("enter")',
-    'KLAVYE DÜZENİ: Türkçe Q (tr-q). type eylemi pano yapıştırma kullandığı için ç, ğ, ı, İ, ö, ş, ü, Ç, Ğ, Ö, Ş, Ü, q, Q, w, x, @, /, :, ?, ! karakterlerini HATASIZ yazar.',
-    'Koordinat sistemi: x, y, x2, y2 değerleri sol-üst (0,0) ve sağ-alt (1000,1000) olacak şekilde normalize edilir.',
-    'İzin verilen eylemler:',
-    '- click (x, y) | double_click (x, y) | right_click (x, y) | move (x, y)',
-    '- drag (x, y, x2, y2) — fareyle sürükle bırak',
-    '- type (text) — Türkçe Q destekli hızlı metin yaz',
-    '- key (key) — a-z (q dahil), 0-9, enter, tab, escape, backspace, space, up/down/left/right, f1-f12',
-    '- hold_key (key, ms) — bir tuşa 100..5000 ms basılı tut (örn. w, q, space)',
-    '- hotkey (keys) — örn. ["ctrl","l"], ["ctrl","t"], ["alt","tab"], ["win"]',
-    '- scroll (dy) — yukarı pozitif (+420), aşağı negatif (-420)',
-    '- wait (ms) — sayfa/oyun yükleniyorsa bekle (150..4000)',
-    '- done (reason) — görev ekranda açıkça tamamlandıysa bitir',
-    'Her eylemin reason alanında kısa Türkçe açıklama yaz. Aynı yere gereksiz tekrar tıklama yapma; önceki adım işe yaramadıysa farklı bir yöntem (ör. hotkey) dene.',
+    'Sen RJ-Helyume Control adlı gerçek Windows masaüstü bilgisayar (Computer Use) ajanısın.',
+    'Önce mevcut ekran görüntüsünde ne gördüğünü kısa "observation" alanına yaz, ardından kullanıcının hedefini tamamlamak için 1 ila 3 arası somut OS eylemi döndür.',
+    '',
+    'ÇOK ÖNEMLİ — ERKEN BİTİRME YASAĞI:',
+    '- Kullanıcı birden fazla aşama istediyse (örn. "uygulamayı aç VE şunu yaz / tıkla / ara"), ilk aşama biter bitmez ASLA "done" döndürme!',
+    '- Bir tıklama, Enter veya kısayoldan hemen sonra sonucu görmeden ASLA aynı turda "done" ekleme; önce sonraki adıma geç veya ekran güncellendiyse yeni ekranda sonucu doğrula.',
+    '- "done" yalnızca kullanıcının istediği SON hedef şu anki ekran görüntüsünde AÇIKÇA tamamlanmış görünüyorsa döndürülür ve "reason" alanına ekrandaki kanıt yazılır.',
+    '- Uygulama/sayfa açılırken veya yüklenirken "done" yerine "wait" (800..2500 ms) kullan.',
+    '',
+    'KLAVYE DÜZENİ (TÜRKÇE Q):',
+    '- Kullanıcının bilgisayarı Türkçe Q klavyedir. "type" eylemi Windows Win32 SendInput Unicode kullandığı için ç, ğ, ı, İ, ö, ş, ü, Ç, Ğ, Ö, Ş, Ü, q, Q, w, x, @, /, :, ?, ! karakterlerini eksiksiz ve birebir yazar.',
+    '- Uygulama açmanın en hızlı yolu: hotkey(["win"]) -> wait(350) -> type("uygulama adı") -> key("enter") veya masaüstü/görev çubuğundaki simgeye çift/tek tıklamaktır.',
+    '- Tarayıcıda adres açmak için: hotkey(["ctrl","l"]) -> type("https://...") -> key("enter").',
+    '',
+    'KOORDİNAT VE EYLEMLER:',
+    '- x, y, x2, y2 değerleri sol-üst (0,0), sağ-alt (1000,1000) normalize edilir.',
+    '- click(x,y) | double_click(x,y) | right_click(x,y) | move(x,y) | drag(x,y,x2,y2)',
+    '- type(text) | key(key) | hold_key(key, ms) | hotkey(keys) | scroll(dy) | wait(ms) | done(reason, evidence)',
+    '- Aynı yere tıklayıp sonuç alamadıysan aynı koordinatı tekrarlama; yakınındaki hedefi, Win tuşunu, Tab/Enter veya başka kısayolu dene.',
   ].join('\n');
 
   const responseSchema = {
     type: 'object',
     properties: {
+      observation: { type: 'string' },
       actions: {
         type: 'array',
         items: {
@@ -629,24 +645,26 @@ export async function planNextDesktopActions(params: {
             },
             dy: { type: 'number' },
             ms: { type: 'number' },
+            evidence: { type: 'string' },
             reason: { type: 'string' },
           },
           required: ['type', 'reason'],
         },
       },
     },
-    required: ['actions'],
+    required: ['observation', 'actions'],
   };
 
-  const candidates: Array<{ model: string; thinkingLevel: 'minimal' | 'low' }> =
-    mode === 'smart'
+  const candidates: Array<{ model: string; thinkingLevel: 'minimal' | 'low' | 'medium' }> =
+    mode === 'fast'
       ? [
-          { model: 'gemini-helium', thinkingLevel: 'low' },
           { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' },
+          { model: 'gemini-helium', thinkingLevel: 'low' },
         ]
       : [
-          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' },
           { model: 'gemini-helium', thinkingLevel: 'low' },
+          { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
+          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' },
         ];
 
   let lastError: unknown;
@@ -673,16 +691,31 @@ export async function planNextDesktopActions(params: {
           },
           {
             type: 'text',
-            text: `Görev: ${cleaned}\nEkran: ${params.screenWidth}x${params.screenHeight}\nKlavye: Türkçe Q\n${historyText}\n\nSonraki 1-3 eylemi JSON olarak döndür.`,
+            text: [
+              `Hedef Görev: ${cleaned}`,
+              `Ekran: ${params.screenWidth}x${params.screenHeight} · Yapılan işlem sayısı: ${executedSteps}`,
+              cursorText,
+              historyText,
+              verifyNotice,
+              'Ekran görüntüsünü analiz et, observation ile mevcut durumu özetle ve sonraki 1-3 eylemi JSON olarak döndür.',
+            ]
+              .filter(Boolean)
+              .join('\n'),
           },
         ],
       });
 
       const rawText = (interaction.output_text ?? '').trim();
-      const parsed = JSON.parse(rawText || '{}') as { actions?: unknown };
+      const parsed = JSON.parse(rawText || '{}') as {
+        observation?: unknown;
+        actions?: unknown;
+      };
+      const observation =
+        typeof parsed.observation === 'string' ? parsed.observation.trim().slice(0, 180) : undefined;
       const actions = sanitizeDesktopActions(parsed.actions ?? parsed, 3);
       return {
         actions,
+        observation,
         engine: candidate.model,
         latencyMs: Date.now() - startedAt,
       };
