@@ -1,0 +1,35 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "npm install --legacy-peer-deps",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "functions": {
+    "api/chat.ts": {
+      "maxDuration": 60
+    },
+    "api/chat/title.ts": {
+      "maxDuration": 15
+    },
+    "api/live-turn.ts": {
+      "maxDuration": 60
+    },
+    "api/auth/send-code.ts": {
+      "maxDuration": 30
+    },
+    "api/auth/verify-code.ts": {
+      "maxDuration": 15
+    },
+    "api/community/ai-answer.ts": {
+      "maxDuration": 30
+    },
+    "api/pc-control/step.ts": {
+      "maxDuration": 30
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/((?!api/).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

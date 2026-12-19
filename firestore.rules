@@ -1,0 +1,295 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'gmailVerifiedEmail', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 200
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 600))
+        && (!('gmailVerifiedEmail' in data) || (data.gmailVerifiedEmail is string && data.gmailVerifiedEmail.size() >= 3 && data.gmailVerifiedEmail.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'model', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'model', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.model is string
+        && data.model in ['helyume-crush', 'helyume-aura', 'helyume-void', 'helyume-1-pro', 'helyume-1-ultra']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['id', 'userId', 'conversationId', 'role', 'content', 'model', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'conversationId', 'role', 'content', 'model', 'engine', 'durationMs', 'attachmentSummary', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.conversationId)
+        && data.role is string
+        && data.role in ['user', 'assistant']
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 32000
+        && data.model is string
+        && data.model in ['helyume-crush', 'helyume-aura', 'helyume-void', 'helyume-1-pro', 'helyume-1-ultra']
+        && (!('engine' in data) || (data.engine is string && data.engine in ['wikipedia', 'api', 'none']))
+        && (!('durationMs' in data) || (data.durationMs is number && data.durationMs >= 0 && data.durationMs <= 600000))
+        && (!('attachmentSummary' in data) || (data.attachmentSummary is string && data.attachmentSummary.size() <= 300))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCommunityQuestion(data) {
+      return data.keys().hasAll(['id', 'authorId', 'authorName', 'title', 'body', 'category', 'visibility', 'answerCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'authorId', 'authorName', 'authorPhotoURL', 'title', 'body', 'category', 'visibility', 'answerCount', 'lastAnswerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.authorId)
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 60
+        && (!('authorPhotoURL' in data) || (data.authorPhotoURL is string && data.authorPhotoURL.size() <= 600))
+        && data.title is string
+        && data.title.size() >= 3
+        && data.title.size() <= 140
+        && data.body is string
+        && data.body.size() >= 5
+        && data.body.size() <= 2000
+        && data.category is string
+        && data.category in ['yapay-zeka', 'kodlama', 'tasarim', 'genel']
+        && data.visibility == 'public'
+        && data.answerCount is number
+        && data.answerCount >= 0
+        && data.answerCount <= 100000
+        && (!('lastAnswerId' in data) || isValidId(data.lastAnswerId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommunityAnswer(data) {
+      return data.keys().hasAll(['id', 'questionId', 'authorId', 'authorName', 'body', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'questionId', 'authorId', 'authorName', 'authorPhotoURL', 'body', 'isAiAnswer', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.questionId)
+        && isValidId(data.authorId)
+        && data.authorId == request.auth.uid
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 60
+        && (!('authorPhotoURL' in data) || (data.authorPhotoURL is string && data.authorPhotoURL.size() <= 600))
+        && data.body is string
+        && data.body.size() >= 2
+        && data.body.size() <= 2000
+        && (!('isAiAnswer' in data) || data.isAiAnswer is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'gmailVerifiedEmail', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      match /conversations/{conversationId} {
+        allow get: if isValidId(userId) && isValidId(conversationId) && isOwner(userId);
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && existing().userId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(conversationId)
+          && isOwner(userId)
+          && isValidConversation(incoming())
+          && incoming().id == conversationId
+          && incoming().userId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId)
+          && isValidId(conversationId)
+          && isOwner(userId)
+          && isValidConversation(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'model', 'updatedAt'])
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidId(conversationId) && isOwner(userId);
+
+        match /messages/{messageId} {
+          allow get: if isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && isOwner(userId);
+          allow list: if isValidId(userId)
+            && isValidId(conversationId)
+            && isOwner(userId)
+            && existing().userId == request.auth.uid
+            && existing().conversationId == conversationId;
+          allow create: if isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && isOwner(userId)
+            && isValidChatMessage(incoming())
+            && incoming().id == messageId
+            && incoming().userId == userId
+            && incoming().conversationId == conversationId
+            && incoming().createdAt == request.time
+            && get(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)).data.userId == request.auth.uid;
+          allow update: if isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && isOwner(userId)
+            && isValidChatMessage(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'model', 'engine', 'durationMs', 'attachmentSummary'])
+            && incoming().id == existing().id
+            && incoming().userId == existing().userId
+            && incoming().conversationId == existing().conversationId
+            && incoming().role == existing().role
+            && incoming().createdAt == existing().createdAt;
+          allow delete: if isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && isOwner(userId);
+        }
+      }
+    }
+
+    match /communityQuestions/{questionId} {
+      allow get: if isValidId(questionId) && existing().visibility == 'public';
+      allow list: if existing().visibility == 'public';
+      allow create: if isValidId(questionId)
+        && isSignedIn()
+        && isValidCommunityQuestion(incoming())
+        && incoming().id == questionId
+        && incoming().authorId == request.auth.uid
+        && incoming().answerCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(questionId)
+        && isSignedIn()
+        && isValidCommunityQuestion(incoming())
+        && (
+          // Action: Author edits question text/category
+          (
+            existing().authorId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'category', 'updatedAt'])
+            && incoming().id == existing().id
+            && incoming().authorId == existing().authorId
+            && incoming().authorName == existing().authorName
+            && incoming().visibility == existing().visibility
+            && incoming().answerCount == existing().answerCount
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+          ) ||
+          // Action: Atomic answer count increment paired with new answer document
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['answerCount', 'lastAnswerId', 'updatedAt'])
+            && 'lastAnswerId' in incoming()
+            && isValidId(incoming().lastAnswerId)
+            && incoming().id == existing().id
+            && incoming().authorId == existing().authorId
+            && incoming().authorName == existing().authorName
+            && incoming().title == existing().title
+            && incoming().body == existing().body
+            && incoming().category == existing().category
+            && incoming().visibility == existing().visibility
+            && incoming().answerCount == existing().answerCount + 1
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && existsAfter(/databases/$(database)/documents/communityQuestions/$(questionId)/answers/$(incoming().lastAnswerId))
+          )
+        );
+      allow delete: if isValidId(questionId)
+        && isSignedIn()
+        && existing().authorId == request.auth.uid;
+
+      match /answers/{answerId} {
+        allow get: if isValidId(questionId)
+          && isValidId(answerId)
+          && get(/databases/$(database)/documents/communityQuestions/$(questionId)).data.visibility == 'public';
+        allow list: if isValidId(questionId)
+          && existing().questionId == questionId;
+        allow create: if isValidId(questionId)
+          && isValidId(answerId)
+          && isSignedIn()
+          && isValidCommunityAnswer(incoming())
+          && incoming().id == answerId
+          && incoming().questionId == questionId
+          && incoming().authorId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/communityQuestions/$(questionId)).data.visibility == 'public';
+        allow update: if isValidId(questionId)
+          && isValidId(answerId)
+          && isSignedIn()
+          && isValidCommunityAnswer(incoming())
+          && existing().authorId == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['body', 'updatedAt'])
+          && incoming().id == existing().id
+          && incoming().questionId == existing().questionId
+          && incoming().authorId == existing().authorId
+          && incoming().authorName == existing().authorName
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/communityQuestions/$(questionId)).data.visibility == 'public';
+        allow delete: if isValidId(questionId)
+          && isValidId(answerId)
+          && isSignedIn()
+          && existing().authorId == request.auth.uid
+          && get(/databases/$(database)/documents/communityQuestions/$(questionId)).data.visibility == 'public';
+      }
+    }
+  }
+}
