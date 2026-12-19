@@ -15,10 +15,14 @@ import {
 } from '../src/lib/research.ts';
 import { deriveConversationTitle, sanitizeConversationTitle } from '../src/lib/storage.ts';
 import {
-  sanitizeDesktopAction,
-  sanitizeDesktopActions,
-  type DesktopAction,
-  type PcEngineMode,
+  clampNormCoord,
+  sanitizeOperatorActions,
+  type OperatorAction,
+  type OperatorChecklistItem,
+  type OperatorEngineMode,
+  type ScreenCopilotGuidance,
+  type SearchCitation,
+  type WorkspaceSnapshot,
 } from '../src/lib/pcControl.ts';
 
 const FALLBACK_LITE_MODEL = 'gemini-3.5-flash-lite';
@@ -563,109 +567,398 @@ export async function generateConversationTitle(params: { prompt: string }): Pro
   return fallback;
 }
 
-export async function planNextDesktopActions(params: {
+function normalizeChecklist(
+  rawChecklist: unknown,
+  fallbackChecklist: OperatorChecklistItem[],
+  completedCountRaw: unknown,
+  hasDoneAction: boolean
+): { checklist: OperatorChecklistItem[]; completedChecklistCount: number } {
+  const rawLabels = Array.isArray(rawChecklist)
+    ? rawChecklist
+        .map((item) => {
+          if (typeof item === 'string') return item.trim();
+          if (item && typeof item === 'object' && 'label' in item && typeof item.label === 'string') {
+            return item.label.trim();
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .slice(0, 5)
+    : [];
+
+  const labels =
+    rawLabels.length > 0
+      ? rawLabels
+      : fallbackChecklist.length > 0
+        ? fallbackChecklist.map((c) => c.label)
+        : ['Kullanıcının isteğini netleştir', 'Gerekli araçta uygula ve sonucu doğrula'];
+
+  const maxCount = labels.length;
+  const parsedCount =
+    typeof completedCountRaw === 'number' && Number.isFinite(completedCountRaw)
+      ? Math.max(0, Math.min(maxCount, Math.round(completedCountRaw)))
+      : 0;
+  const completedCount = hasDoneAction ? maxCount : Math.min(parsedCount, maxCount);
+
+  const checklist: OperatorChecklistItem[] = labels.map((label, idx) => ({
+    id: `chk-${idx + 1}`,
+    label: label.slice(0, 90),
+    status:
+      idx < completedCount
+        ? 'done'
+        : idx === completedCount && !hasDoneAction
+          ? 'in_progress'
+          : 'pending',
+  }));
+
+  return { checklist, completedChecklistCount: completedCount };
+}
+
+export async function runOperatorTurn(params: {
   instruction: string;
-  screenshotBase64: string;
-  screenWidth: number;
-  screenHeight: number;
-  cursorX?: number;
-  cursorY?: number;
-  executedSteps?: number;
-  verifyCompletion?: boolean;
-  history: string[];
-  engineMode?: PcEngineMode;
+  engineMode?: OperatorEngineMode;
+  executedCount?: number;
+  currentChecklist?: OperatorChecklistItem[];
+  workspace?: WorkspaceSnapshot;
+  history?: string[];
 }): Promise<{
-  actions: DesktopAction[];
-  observation?: string;
+  understoodGoal: string;
+  thought: string;
+  checklist: OperatorChecklistItem[];
+  completedChecklistCount: number;
+  actions: OperatorAction[];
   engine: string;
   latencyMs: number;
 }> {
   const startedAt = Date.now();
-  const cleaned = params.instruction.trim().slice(0, 700);
   const ai = getAiClient();
-  const base64 = params.screenshotBase64.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
-  const mode: PcEngineMode = params.engineMode === 'fast' ? 'fast' : 'smart';
-  const executedSteps = Math.max(0, Math.round(Number(params.executedSteps) || 0));
+  const instruction = params.instruction.trim().slice(0, 800);
+  const engineMode: OperatorEngineMode =
+    params.engineMode === 'balanced' ? 'balanced' : 'claude_like';
+  const executedCount = Math.max(0, Math.round(Number(params.executedCount) || 0));
+  const currentChecklist = Array.isArray(params.currentChecklist)
+    ? params.currentChecklist.slice(0, 6)
+    : [];
+  const history = Array.isArray(params.history) ? params.history.slice(-12) : [];
+
+  const ws = params.workspace;
+  const workspaceSummary = ws
+    ? [
+        `Aktif Uygulama: ${ws.activeApp}`,
+        `Tarayıcı Sorgusu: ${ws.browserQuery || '(boş)'}`,
+        `Tarayıcı Özeti: ${ws.browserAnswerPreview ? ws.browserAnswerPreview.slice(0, 1200) : '(henüz arama yok)'}`,
+        `Not Başlığı: ${ws.noteTitle || '(boş)'}`,
+        `Not İçeriği: ${ws.notePreview ? ws.notePreview.slice(0, 1000) : '(boş)'}`,
+        `Kod Dili: ${ws.codeLanguage} · Kod: ${ws.codePreview ? ws.codePreview.slice(0, 1000) : '(boş)'}`,
+        `Kod Çıktısı: ${ws.codeOutputPreview ? ws.codeOutputPreview.slice(0, 600) : '(yok)'}`,
+        `Hesaplayıcı: ${ws.calcExpression || '(boş)'} = ${ws.calcResult || '(yok)'}`,
+      ].join('\n')
+    : 'Çalışma alanı henüz boş.';
+
+  const checklistText =
+    currentChecklist.length > 0
+      ? `Mevcut Kontrol Listesi:\n${currentChecklist.map((c, i) => `${i + 1}. [${c.status}] ${c.label}`).join('\n')}`
+      : 'Kontrol listesi henüz oluşturulmadı — ilk turda kısa, somut 2-4 maddelik kontrol listesi oluştur.';
 
   const historyText =
-    params.history.length > 0
-      ? `Şimdiye kadar uygulanan adımlar:\n${params.history.map((h, i) => `${i + 1}. ${h}`).join('\n')}`
-      : 'Henüz hiçbir adım uygulanmadı.';
-
-  const cursorText =
-    typeof params.cursorX === 'number' && typeof params.cursorY === 'number'
-      ? `Mevcut fare konumu: (${Math.round(params.cursorX)}, ${Math.round(params.cursorY)}) [0..1000]`
-      : '';
-
-  const verifyNotice = params.verifyCompletion
-    ? 'ÖNEMLİ DOĞRULAMA: Önceki turda görevin bittiğini söyledin. Şimdi bu YENİ ekran görüntüsünü dikkatle incele; kullanıcının istediği TÜM aşamalar gerçekten ekranda tamamlandıysa done ver, aksi halde eksik kalan sonraki adımları hemen üret!'
-    : '';
+    history.length > 0
+      ? `Önceki Adımlar:\n${history.map((h, i) => `${i + 1}. ${h}`).join('\n')}`
+      : 'Henüz adım çalıştırılmadı.';
 
   const systemInstruction = [
-    'Sen RJ-Helyume Control adlı gerçek Windows masaüstü bilgisayar (Computer Use) ajanısın.',
-    'Önce mevcut ekran görüntüsünde ne gördüğünü kısa "observation" alanına yaz, ardından kullanıcının hedefini tamamlamak için 1 ila 3 arası somut OS eylemi döndür.',
+    'Sen Claude Computer Use seviyesinde muhakeme yapan, kurulumsuz RJ-Helyume Operator ajanısın.',
+    'Kullanıcı yalnızca 2-3 kelime bile yazsa (örn. "dolar kuru", "alışveriş notu", "js hesap makinesi", "yapay zeka haberleri not al") önce niyeti derinlemesine çözüp "understoodGoal" alanına net Türkçe hedefi yaz, ardından 2-4 somut adımdan oluşan "checklist" oluştur.',
     '',
-    'ÇOK ÖNEMLİ — ERKEN BİTİRME YASAĞI:',
-    '- Kullanıcı birden fazla aşama istediyse (örn. "uygulamayı aç VE şunu yaz / tıkla / ara"), ilk aşama biter bitmez ASLA "done" döndürme!',
-    '- Bir tıklama, Enter veya kısayoldan hemen sonra sonucu görmeden ASLA aynı turda "done" ekleme; önce sonraki adıma geç veya ekran güncellendiyse yeni ekranda sonucu doğrula.',
-    '- "done" yalnızca kullanıcının istediği SON hedef şu anki ekran görüntüsünde AÇIKÇA tamamlanmış görünüyorsa döndürülür ve "reason" alanına ekrandaki kanıt yazılır.',
-    '- Uygulama/sayfa açılırken veya yüklenirken "done" yerine "wait" (800..2500 ms) kullan.',
+    'ÇALIŞMA ALANI ARAÇLARI (sıfır kurulum, anında çalışır):',
+    '1. open_app(app: "browser" | "notes" | "code" | "calc", reason)',
+    '2. web_search(query, reason) — Gerçek Google Araması çalıştırır ve Tarayıcı sekmesini canlı veriler + kaynak linklerle doldurur.',
+    '3. write_note(title?, content, append?, reason) — Notlar uygulamasına eksiksiz Türkçe Q metin (ç,ğ,ı,İ,ö,ş,ü,q,Q,w,x tam destekli) yazar.',
+    '4. write_code(language: "javascript" | "html" | "python", code, run: true, reason) — Kod Stüdyosu sekmesine tam, çalışır kod yazar ve JS/HTML ise anında çalıştırır/önizler.',
+    '5. run_calc(expression, reason) — Hesaplayıcı sekmesinde gerçek matematik hesaplar (örn. "(1500 * 1.2) + 450").',
+    '6. wait(ms, reason)',
+    '7. done(summary, reason) — YALNIZCA tüm checklist maddeleri gerçekten tamamlandığında verilir!',
     '',
-    'KLAVYE DÜZENİ (TÜRKÇE Q):',
-    '- Kullanıcının bilgisayarı Türkçe Q klavyedir. "type" eylemi Windows Win32 SendInput Unicode kullandığı için ç, ğ, ı, İ, ö, ş, ü, Ç, Ğ, Ö, Ş, Ü, q, Q, w, x, @, /, :, ?, ! karakterlerini eksiksiz ve birebir yazar.',
-    '- Uygulama açmanın en hızlı yolu: hotkey(["win"]) -> wait(350) -> type("uygulama adı") -> key("enter") veya masaüstü/görev çubuğundaki simgeye çift/tek tıklamaktır.',
-    '- Tarayıcıda adres açmak için: hotkey(["ctrl","l"]) -> type("https://...") -> key("enter").',
-    '',
-    'KOORDİNAT VE EYLEMLER:',
-    '- x, y, x2, y2 değerleri sol-üst (0,0), sağ-alt (1000,1000) normalize edilir.',
-    '- click(x,y) | double_click(x,y) | right_click(x,y) | move(x,y) | drag(x,y,x2,y2)',
-    '- type(text) | key(key) | hold_key(key, ms) | hotkey(keys) | scroll(dy) | wait(ms) | done(reason, evidence)',
-    '- Aynı yere tıklayıp sonuç alamadıysan aynı koordinatı tekrarlama; yakınındaki hedefi, Win tuşunu, Tab/Enter veya başka kısayolu dene.',
+    'KRİTİK KURALLAR (ERKEN BİTİRME YASAĞI):',
+    '- Kullanıcının istediği tüm parçalar (örneğin hem araştırma hem not alma veya hem kod yazma hem çalıştırma) bitmeden ASLA "done" döndürme!',
+    '- "web_search" çağırdığın turda hemen "write_note" veya "done" çağırma; önce aramanın sonucunu sonraki turda `Tarayıcı Özeti` içinden oku, sonra not/kod/hesap adımını uygula!',
+    '- İlk turda (Yapılan işlem sayısı: 0) ASLA "done" döndürme; en az bir gerçek eylem uygula.',
+    '- Aynı turda birden fazla eylem dönersen (en fazla 2-3 mantıklı ardışık eylem), sonuna "done" EKLEME; doğrulama ve "done" bir sonraki turda verilmelidir.',
+    '- Notlar ve kodlar asla yarım, yer tutucu ("TODO") veya yüzeysel olmamalı; kullanıcının işini gerçekten bitiren zengin içerik üret.',
+    '- Türkçe Q karakterlerini (ç, ğ, ı, İ, ö, ş, ü, q, Q) doğal ve hatasız kullan.',
   ].join('\n');
 
   const responseSchema = {
     type: 'object',
     properties: {
-      observation: { type: 'string' },
+      understoodGoal: { type: 'string' },
+      thought: { type: 'string' },
+      checklist: {
+        type: 'array',
+        items: { type: 'string' },
+      },
+      completedChecklistCount: { type: 'number' },
       actions: {
         type: 'array',
         items: {
           type: 'object',
           properties: {
             type: { type: 'string' },
-            x: { type: 'number' },
-            y: { type: 'number' },
-            x2: { type: 'number' },
-            y2: { type: 'number' },
-            text: { type: 'string' },
-            key: { type: 'string' },
-            keys: {
-              type: 'array',
-              items: { type: 'string' },
-            },
-            dy: { type: 'number' },
+            app: { type: 'string' },
+            query: { type: 'string' },
+            title: { type: 'string' },
+            content: { type: 'string' },
+            append: { type: 'boolean' },
+            language: { type: 'string' },
+            code: { type: 'string' },
+            run: { type: 'boolean' },
+            expression: { type: 'string' },
             ms: { type: 'number' },
-            evidence: { type: 'string' },
+            summary: { type: 'string' },
             reason: { type: 'string' },
           },
           required: ['type', 'reason'],
         },
       },
     },
-    required: ['observation', 'actions'],
+    required: [
+      'understoodGoal',
+      'thought',
+      'checklist',
+      'completedChecklistCount',
+      'actions',
+    ],
   };
 
   const candidates: Array<{ model: string; thinkingLevel: 'minimal' | 'low' | 'medium' }> =
-    mode === 'fast'
+    engineMode === 'balanced'
       ? [
-          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' },
-          { model: 'gemini-helium', thinkingLevel: 'low' },
-        ]
-      : [
           { model: 'gemini-helium', thinkingLevel: 'low' },
           { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
           { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' },
+        ]
+      : [
+          { model: 'gemini-4-hydrogen', thinkingLevel: 'medium' },
+          { model: 'gemini-helium', thinkingLevel: 'low' },
+          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' },
         ];
+
+  let lastError: unknown;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    try {
+      const interaction = await ai.interactions.create({
+        model: candidate.model,
+        system_instruction: systemInstruction,
+        generation_config: {
+          thinking_level: candidate.thinkingLevel,
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: responseSchema,
+        },
+        store: false,
+        input: [
+          `Kullanıcı İsteği: ${instruction}`,
+          `Yapılan İşlem Sayısı: ${executedCount}`,
+          checklistText,
+          '',
+          'Mevcut Çalışma Alanı Durumu:',
+          workspaceSummary,
+          '',
+          historyText,
+          '',
+          'Yukarıdaki duruma göre niyeti açıkla, kontrol listesini güncelle ve sonraki somut eylemi/eylemleri JSON olarak döndür.',
+        ].join('\n'),
+      });
+
+      const rawText = (interaction.output_text ?? '').trim();
+      const parsed = JSON.parse(rawText || '{}') as {
+        understoodGoal?: unknown;
+        thought?: unknown;
+        checklist?: unknown;
+        completedChecklistCount?: unknown;
+        actions?: unknown;
+      };
+
+      const understoodGoal =
+        typeof parsed.understoodGoal === 'string' && parsed.understoodGoal.trim()
+          ? parsed.understoodGoal.trim().slice(0, 220)
+          : instruction;
+
+      const thought =
+        typeof parsed.thought === 'string' && parsed.thought.trim()
+          ? parsed.thought.trim().slice(0, 420)
+          : 'İsteğin sonraki adımı planlanıyor.';
+
+      const rawActionsList = Array.isArray(parsed.actions) ? parsed.actions : [];
+      const modelRequestedDoneOnly =
+        rawActionsList.length === 1 &&
+        rawActionsList[0] &&
+        typeof rawActionsList[0] === 'object' &&
+        (rawActionsList[0] as { type?: unknown }).type === 'done';
+
+      const tentativeChecklist = normalizeChecklist(
+        parsed.checklist,
+        currentChecklist,
+        parsed.completedChecklistCount,
+        false
+      );
+
+      const checklistComplete =
+        tentativeChecklist.checklist.length > 0 &&
+        tentativeChecklist.completedChecklistCount >= tentativeChecklist.checklist.length;
+
+      const allowDone = executedCount > 0 && (checklistComplete || modelRequestedDoneOnly);
+      const actions = sanitizeOperatorActions(parsed.actions ?? parsed, {
+        allowDone,
+        maxSteps: 3,
+      });
+
+      const finalHasDone = actions.length === 1 && actions[0].type === 'done';
+      const normalized = normalizeChecklist(
+        parsed.checklist,
+        currentChecklist,
+        parsed.completedChecklistCount,
+        finalHasDone
+      );
+
+      return {
+        understoodGoal,
+        thought,
+        checklist: normalized.checklist,
+        completedChecklistCount: normalized.completedChecklistCount,
+        actions,
+        engine: candidate.model,
+        latencyMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      lastError = err;
+      if (i === candidates.length - 1) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError ?? new Error('Gemini operatör adımı oluşturulamadı.');
+}
+
+export async function runOperatorWebSearch(params: {
+  query: string;
+}): Promise<{
+  answer: string;
+  citations: SearchCitation[];
+  engine: string;
+  latencyMs: number;
+}> {
+  const startedAt = Date.now();
+  const ai = getAiClient();
+  const query = params.query.trim().slice(0, 320);
+
+  const models = ['gemini-helium', 'gemini-4-hydrogen'];
+  let lastError: unknown;
+
+  for (let i = 0; i < models.length; i += 1) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: models[i],
+        system_instruction:
+          'Sen RJ-Helyume Operator yerleşik tarayıcı arama motorusun. Google Arama sonuçlarına dayanarak güncel, net, doğrulanmış ve kolay okunur Türkçe özet hazırla. Kısa başlıklar veya maddeler kullan.',
+        input: query,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      });
+
+      const citationsByUrl = new Map<string, SearchCitation>();
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && ann.url && !citationsByUrl.has(ann.url)) {
+                  citationsByUrl.set(ann.url, {
+                    url: ann.url,
+                    title: (ann.title || ann.url).slice(0, 120),
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const answer = (interaction.output_text ?? '').trim() || 'Arama sonucu alınamadı.';
+      return {
+        answer,
+        citations: Array.from(citationsByUrl.values()).slice(0, 8),
+        engine: models[i],
+        latencyMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      lastError = err;
+      if (i === models.length - 1) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError ?? new Error('Web araması tamamlanamadı.');
+}
+
+export async function analyzeLiveScreenCopilot(params: {
+  instruction: string;
+  screenshotBase64: string;
+  screenWidth: number;
+  screenHeight: number;
+  engineMode?: OperatorEngineMode;
+  history?: string[];
+}): Promise<{
+  guidance: ScreenCopilotGuidance;
+  engine: string;
+  latencyMs: number;
+}> {
+  const startedAt = Date.now();
+  const ai = getAiClient();
+  const instruction = params.instruction.trim().slice(0, 700);
+  const base64 = params.screenshotBase64.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
+  const engineMode: OperatorEngineMode =
+    params.engineMode === 'balanced' ? 'balanced' : 'claude_like';
+  const history = Array.isArray(params.history) ? params.history.slice(-10) : [];
+
+  const systemInstruction = [
+    'Sen RJ-Helyume Canlı Ekran Rehberisin (kurulumsuz tarayıcı ekran paylaşımı analisti).',
+    'Kullanıcının paylaştığı ekran görüntüsünü dikkatle incele, ne yapmak istediğini kısa bir cümlede bile anla ve tam olarak nereye tıklaması/ne yazması gerektiğini göster.',
+    'ÖNEMLİ DÜRÜSTLÜK: Harici masaüstü pencerelerine doğrudan tıklama yetkin yok; kullanıcıya net yönlendirme ve (targetX, targetY) [0..1000 normalize koordinat] hedef işareti verirsin.',
+    'Kullanıcının istediği hedef şu anki ekranda tamamen tamamlanmış görünüyorsa completed=true ver; aksi halde completed=false ver ve tam sonraki somut adımı söyle.',
+  ].join('\n');
+
+  const responseSchema = {
+    type: 'object',
+    properties: {
+      understoodGoal: { type: 'string' },
+      observation: { type: 'string' },
+      stepInstruction: { type: 'string' },
+      targetX: { type: 'number' },
+      targetY: { type: 'number' },
+      targetLabel: { type: 'string' },
+      completed: { type: 'boolean' },
+    },
+    required: ['understoodGoal', 'observation', 'stepInstruction', 'completed'],
+  };
+
+  const candidates: Array<{ model: string; thinkingLevel: 'minimal' | 'low' | 'medium' }> =
+    engineMode === 'balanced'
+      ? [
+          { model: 'gemini-helium', thinkingLevel: 'low' },
+          { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
+        ]
+      : [
+          { model: 'gemini-4-hydrogen', thinkingLevel: 'medium' },
+          { model: 'gemini-helium', thinkingLevel: 'low' },
+        ];
+
+  const historyText =
+    history.length > 0 ? `Önceki rehber adımları:\n${history.join('\n')}` : '';
 
   let lastError: unknown;
   for (let i = 0; i < candidates.length; i += 1) {
@@ -692,12 +985,10 @@ export async function planNextDesktopActions(params: {
           {
             type: 'text',
             text: [
-              `Hedef Görev: ${cleaned}`,
-              `Ekran: ${params.screenWidth}x${params.screenHeight} · Yapılan işlem sayısı: ${executedSteps}`,
-              cursorText,
+              `Hedef: ${instruction}`,
+              `Ekran Boyutu: ${params.screenWidth}x${params.screenHeight}`,
               historyText,
-              verifyNotice,
-              'Ekran görüntüsünü analiz et, observation ile mevcut durumu özetle ve sonraki 1-3 eylemi JSON olarak döndür.',
+              'Mevcut ekrana bak, hedefi açıkla, tam konum için 0..1000 arası targetX/targetY koordinatı ve net Türkçe adım yönergesi üret.',
             ]
               .filter(Boolean)
               .join('\n'),
@@ -705,17 +996,42 @@ export async function planNextDesktopActions(params: {
         ],
       });
 
-      const rawText = (interaction.output_text ?? '').trim();
-      const parsed = JSON.parse(rawText || '{}') as {
+      const parsed = JSON.parse((interaction.output_text ?? '').trim() || '{}') as {
+        understoodGoal?: unknown;
         observation?: unknown;
-        actions?: unknown;
+        stepInstruction?: unknown;
+        targetX?: unknown;
+        targetY?: unknown;
+        targetLabel?: unknown;
+        completed?: unknown;
       };
-      const observation =
-        typeof parsed.observation === 'string' ? parsed.observation.trim().slice(0, 180) : undefined;
-      const actions = sanitizeDesktopActions(parsed.actions ?? parsed, 3);
+
+      const guidance: ScreenCopilotGuidance = {
+        understoodGoal:
+          typeof parsed.understoodGoal === 'string' && parsed.understoodGoal.trim()
+            ? parsed.understoodGoal.trim().slice(0, 200)
+            : instruction,
+        observation:
+          typeof parsed.observation === 'string' && parsed.observation.trim()
+            ? parsed.observation.trim().slice(0, 260)
+            : 'Paylaşılan ekran analiz edildi.',
+        stepInstruction:
+          typeof parsed.stepInstruction === 'string' && parsed.stepInstruction.trim()
+            ? parsed.stepInstruction.trim().slice(0, 280)
+            : 'İşaretli hedef alanı kontrol edin.',
+        targetX:
+          parsed.targetX !== undefined ? clampNormCoord(parsed.targetX, 500) : undefined,
+        targetY:
+          parsed.targetY !== undefined ? clampNormCoord(parsed.targetY, 500) : undefined,
+        targetLabel:
+          typeof parsed.targetLabel === 'string' && parsed.targetLabel.trim()
+            ? parsed.targetLabel.trim().slice(0, 60)
+            : undefined,
+        completed: Boolean(parsed.completed),
+      };
+
       return {
-        actions,
-        observation,
+        guidance,
         engine: candidate.model,
         latencyMs: Date.now() - startedAt,
       };
@@ -727,17 +1043,5 @@ export async function planNextDesktopActions(params: {
     }
   }
 
-  throw lastError ?? new Error('Gemini eylem planı oluşturulamadı.');
-}
-
-export async function planNextDesktopStep(params: {
-  instruction: string;
-  screenshotBase64: string;
-  screenWidth: number;
-  screenHeight: number;
-  history: string[];
-  engineMode?: PcEngineMode;
-}): Promise<DesktopAction> {
-  const result = await planNextDesktopActions(params);
-  return sanitizeDesktopAction(result.actions[0]);
+  throw lastError ?? new Error('Ekran görüntüsü analiz edilemedi.');
 }

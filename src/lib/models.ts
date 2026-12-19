@@ -43,9 +43,9 @@ export const HELYUME_MODELS: readonly HelyumeModelConfig[] = [
     id: 'helyume-control',
     name: 'RJ-Helyume Control',
     shortLabel: 'Control',
-    description: 'Uzaktan PC kontrolü — fareyi oynattığında kontrolü sana bırakır',
+    description: 'Kurulumsuz Claude-tarzı Çalışma Alanı ve Canlı Ekran Rehberi',
     speedNote: 'Otomasyon',
-    backendModel: 'gemini-3.5-flash-lite',
+    backendModel: 'gemini-4-hydrogen',
     isPcControl: true,
   },
 ] as const;

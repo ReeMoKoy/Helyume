@@ -1,55 +1,76 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
+  Bot,
+  Calculator,
   Check,
+  CheckCircle2,
+  Circle,
+  Code2,
   Copy,
   Download,
   ExternalLink,
+  FileText,
+  Globe,
   Hand,
-  Keyboard,
-  Monitor,
+  Loader2,
   MonitorUp,
-  MousePointerClick,
   Pause,
   Play,
   RefreshCw,
-  ShieldCheck,
+  Search,
   Sparkles,
   Square,
-  Terminal,
-  Unplug,
-  Zap,
-  AlertTriangle,
-  History,
-  X,
+  Target,
 } from 'lucide-react';
 import {
-  DEFAULT_AGENT_WS_URL,
   DEFAULT_OWNER_RESUME_DELAY_SEC,
-  DEFAULT_STEP_LIMIT,
-  DESKTOP_AGENT_VERSION,
-  STEP_LIMIT_OPTIONS,
-  type DesktopAction,
-  type DesktopAgentLogEntry,
-  type PcControlMode,
-  type PcEngineMode,
-  generateDesktopAgentPythonScript,
-  isSafeLocalAgentUrl,
-  sanitizeDesktopActions,
+  DELAY_OPTIONS,
+  WORKSPACE_APP_COORDS,
+  applyOwnerInput,
+  checkOwnerRelease,
+  evaluateSafeMath,
+  type OperatorAction,
+  type OperatorChecklistItem,
+  type OperatorEngineMode,
+  type OperatorMode,
+  type OperatorTimelineEntry,
+  type PcOwnerArbitrator,
+  type ScreenCopilotGuidance,
+  type SearchCitation,
+  type WorkspaceAppId,
+  type WorkspaceSnapshot,
 } from '../lib/pcControl';
-
-const INSTALL_CMD = 'py -m pip install websockets pyautogui pynput mss pillow';
-const DELAY_OPTIONS = [1.5, 2.5, 4] as const;
-
-const QUICK_COMMANDS = [
-  'Tarayıcıda yeni sekme aç ve youtube.com adresine git',
-  'Ekranın ortasındaki arama kutusunu bul ve tıkla',
-  'Masaüstündeki en güncel klasörü aç',
-] as const;
 
 interface RemotePcControlViewProps {
   onBackToChat: () => void;
 }
+
+const STARTER_PROMPTS = [
+  'Dolar kuru nedir, araştır ve özetini Notlar’a yaz',
+  'Haftalık çalışma planı notu hazırla',
+  'JS ile 1’den 10’a kadar kareleri hesaplayan kod yaz ve çalıştır',
+  '(2450 * 1.2) + 380 sonucunu hesapla',
+] as const;
+
+const WORKSPACE_APPS: Array<{
+  id: WorkspaceAppId;
+  label: string;
+  icon: typeof Globe;
+}> = [
+  { id: 'browser', label: 'Tarayıcı', icon: Globe },
+  { id: 'notes', label: 'Notlar', icon: FileText },
+  { id: 'code', label: 'Kod Stüdyosu', icon: Code2 },
+  { id: 'calc', label: 'Hesaplayıcı', icon: Calculator },
+];
+
+const CALC_KEYS = [
+  '7', '8', '9', '/',
+  '4', '5', '6', '*',
+  '1', '2', '3', '-',
+  '0', '.', '(', ')',
+] as const;
 
 function nowTimeLabel(): string {
   try {
@@ -63,1211 +84,1635 @@ function nowTimeLabel(): string {
   }
 }
 
+function makeId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function runSandboxedJavascript(code: string): { output: string; isError: boolean } {
+  const logs: string[] = [];
+  const captureConsole = {
+    log: (...args: unknown[]) => {
+      logs.push(
+        args
+          .map((a) => {
+            if (typeof a === 'string') return a;
+            try {
+              return JSON.stringify(a);
+            } catch {
+              return String(a);
+            }
+          })
+          .join(' ')
+      );
+    },
+    warn: (...args: unknown[]) => captureConsole.log(...args),
+    error: (...args: unknown[]) => captureConsole.log('HATA:', ...args),
+  };
+
+  try {
+    const fn = new Function('console', `"use strict";\n${code}`);
+    const returned = fn(captureConsole) as unknown;
+    const lines = [...logs];
+    if (returned !== undefined) {
+      lines.push(
+        typeof returned === 'string'
+          ? returned
+          : (() => {
+              try {
+                return JSON.stringify(returned, null, 2);
+              } catch {
+                return String(returned);
+              }
+            })()
+      );
+    }
+    return {
+      output: lines.length > 0 ? lines.join('\n') : 'Kod başarıyla çalıştı (konsol çıktısı yok).',
+      isError: false,
+    };
+  } catch (err) {
+    return {
+      output: err instanceof Error ? `Çalıştırma Hatası: ${err.message}` : 'Kod çalıştırılamadı.',
+      isError: true,
+    };
+  }
+}
+
 export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) {
-  const [wsUrl, setWsUrl] = useState(DEFAULT_AGENT_WS_URL);
-  const [pairingToken, setPairingToken] = useState('');
+  const [operatorMode, setOperatorMode] = useState<OperatorMode>('workspace');
+  const [engineMode, setEngineMode] = useState<OperatorEngineMode>('claude_like');
   const [resumeDelaySec, setResumeDelaySec] = useState<number>(DEFAULT_OWNER_RESUME_DELAY_SEC);
-  const [engineMode, setEngineMode] = useState<PcEngineMode>('smart');
-  const [stepLimit, setStepLimit] = useState<number>(DEFAULT_STEP_LIMIT);
-  const [mode, setMode] = useState<PcControlMode>('disconnected');
-  const [agentConnected, setAgentConnected] = useState(false);
-  const [agentVersion, setAgentVersion] = useState<string | null>(null);
-  const [screenShareActive, setScreenShareActive] = useState(false);
-  const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [copiedInstall, setCopiedInstall] = useState(false);
+  const [mobilePanel, setMobilePanel] = useState<'agent' | 'stage'>('agent');
 
-  const [screenshotBase64, setScreenshotBase64] = useState<string | null>(null);
-  const [screenSize, setScreenSize] = useState<{ width: number; height: number }>({
-    width: 1920,
-    height: 1080,
-  });
-  const [lastPointer, setLastPointer] = useState<{ x: number; y: number; label: string } | null>(
-    null
+  // Operator session & reasoning state
+  const [promptInput, setPromptInput] = useState('');
+  const [status, setStatus] = useState<'idle' | 'running' | 'paused' | 'done' | 'error'>('idle');
+  const [understoodGoal, setUnderstoodGoal] = useState<string | null>(null);
+  const [checklist, setChecklist] = useState<OperatorChecklistItem[]>([]);
+  const [timeline, setTimeline] = useState<OperatorTimelineEntry[]>([]);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Interactive workspace state
+  const [activeApp, setActiveApp] = useState<WorkspaceAppId>('browser');
+  const [browserQuery, setBrowserQuery] = useState('');
+  const [browserAnswer, setBrowserAnswer] = useState('');
+  const [browserCitations, setBrowserCitations] = useState<SearchCitation[]>([]);
+  const [browserSearching, setBrowserSearching] = useState(false);
+
+  const [noteTitle, setNoteTitle] = useState('Çalışma Notu');
+  const [noteContent, setNoteContent] = useState('');
+  const [copiedNote, setCopiedNote] = useState(false);
+
+  const [codeLanguage, setCodeLanguage] = useState<'javascript' | 'html' | 'python'>('javascript');
+  const [codeContent, setCodeContent] = useState(
+    'const kareler = [1, 2, 3, 4, 5].map((n) => `${n}² = ${n * n}`);\nconsole.log(kareler.join(" | "));'
   );
+  const [codeOutput, setCodeOutput] = useState('');
+  const [codeOutputError, setCodeOutputError] = useState(false);
+
+  const [calcExpression, setCalcExpression] = useState('');
+  const [calcResult, setCalcResult] = useState('0');
+  const [calcError, setCalcError] = useState<string | null>(null);
+  const [calcTape, setCalcTape] = useState<Array<{ expr: string; res: string }>>([]);
+
+  // Animated AI cursor & owner mouse-override state
+  const [cursorPos, setCursorPos] = useState<{ x: number; y: number; label: string; active: boolean }>({
+    x: 50,
+    y: 50,
+    label: '',
+    active: false,
+  });
   const [ownerOverrideRemaining, setOwnerOverrideRemaining] = useState(0);
-  const [commandInput, setCommandInput] = useState('');
-  const [stepCount, setStepCount] = useState(0);
-  const [logs, setLogs] = useState<DesktopAgentLogEntry[]>([]);
-  const [showMobileHistory, setShowMobileHistory] = useState(false);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  // Live Screen-Share Copilot state
+  const [screenActive, setScreenActive] = useState(false);
+  const [screenAutoFollow, setScreenAutoFollow] = useState(false);
+  const [screenAnalyzing, setScreenAnalyzing] = useState(false);
+  const [screenError, setScreenError] = useState<string | null>(null);
+  const [screenGuidance, setScreenGuidance] = useState<ScreenCopilotGuidance | null>(null);
+
+  // Mutable refs for async autonomous loops
   const runTokenRef = useRef(0);
-  const ownerOverrideRef = useRef(false);
   const pausedRef = useRef(false);
-  const resumeDelayRef = useRef(resumeDelaySec);
   const engineModeRef = useRef(engineMode);
-  const stepLimitRef = useRef(stepLimit);
-  const screenSizeRef = useRef(screenSize);
-  const historyRef = useRef<string[]>([]);
-  const captureResolverRef = useRef<((frame: {
-    imageBase64: string;
-    width: number;
-    height: number;
-    cursorX?: number;
-    cursorY?: number;
-  }) => void) | null>(null);
-  const captureRejecterRef = useRef<((err: Error) => void) | null>(null);
-  const actionResolverRef = useRef<((status: 'done' | 'deferred') => void) | null>(null);
-
-  useEffect(() => {
-    resumeDelayRef.current = resumeDelaySec;
-  }, [resumeDelaySec]);
+  const arbitratorRef = useRef<PcOwnerArbitrator>({
+    ownerOverride: false,
+    resumeAtMs: null,
+    resumeDelayMs: DEFAULT_OWNER_RESUME_DELAY_SEC * 1000,
+  });
+  const workspaceRef = useRef<WorkspaceSnapshot>({
+    activeApp: 'browser',
+    browserQuery: '',
+    browserAnswerPreview: '',
+    noteTitle: 'Çalışma Notu',
+    notePreview: '',
+    codeLanguage: 'javascript',
+    codePreview: codeContent,
+    codeOutputPreview: '',
+    calcExpression: '',
+    calcResult: '0',
+  });
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const screenLoopTokenRef = useRef(0);
 
   useEffect(() => {
     engineModeRef.current = engineMode;
   }, [engineMode]);
 
   useEffect(() => {
-    stepLimitRef.current = stepLimit;
-  }, [stepLimit]);
+    arbitratorRef.current = {
+      ...arbitratorRef.current,
+      resumeDelayMs: resumeDelaySec * 1000,
+    };
+  }, [resumeDelaySec]);
 
   useEffect(() => {
-    screenSizeRef.current = screenSize;
-  }, [screenSize]);
+    workspaceRef.current = {
+      activeApp,
+      browserQuery,
+      browserAnswerPreview: browserAnswer.slice(0, 1400),
+      noteTitle,
+      notePreview: noteContent.slice(0, 1200),
+      codeLanguage,
+      codePreview: codeContent.slice(0, 1200),
+      codeOutputPreview: codeOutput.slice(0, 600),
+      calcExpression,
+      calcResult,
+    };
+  }, [
+    activeApp,
+    browserQuery,
+    browserAnswer,
+    noteTitle,
+    noteContent,
+    codeLanguage,
+    codeContent,
+    codeOutput,
+    calcExpression,
+    calcResult,
+  ]);
 
-  const appendLog = useCallback(
-    (kind: DesktopAgentLogEntry['kind'], text: string, meta?: string) => {
-      setLogs((prev) => [
+  // Countdown tick for owner mouse override
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!arbitratorRef.current.ownerOverride) {
+        setOwnerOverrideRemaining((prev) => (prev === 0 ? 0 : 0));
+        return;
+      }
+      const next = checkOwnerRelease(arbitratorRef.current, Date.now());
+      arbitratorRef.current = next;
+      if (!next.ownerOverride || next.resumeAtMs === null) {
+        setOwnerOverrideRemaining(0);
+      } else {
+        setOwnerOverrideRemaining(Math.max(0, (next.resumeAtMs - Date.now()) / 1000));
+      }
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const appendTimeline = useCallback(
+    (entry: Omit<OperatorTimelineEntry, 'id' | 'time'>) => {
+      setTimeline((prev) => [
+        ...prev.slice(-60),
         {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          ...entry,
+          id: makeId('tl'),
           time: nowTimeLabel(),
-          kind,
-          text,
-          meta,
         },
-        ...prev.slice(0, 59),
       ]);
     },
     []
   );
 
-  const stopScreenShare = useCallback(() => {
-    if (mediaStreamRef.current) {
-      for (const track of mediaStreamRef.current.getTracks()) {
-        track.stop();
+  const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+
+  const waitWhilePausedOrOwner = useCallback(async (token: number): Promise<boolean> => {
+    while (runTokenRef.current === token) {
+      const released = checkOwnerRelease(arbitratorRef.current, Date.now());
+      arbitratorRef.current = released;
+      if (!pausedRef.current && !released.ownerOverride) {
+        return true;
       }
+      await sleep(140);
+    }
+    return false;
+  }, []);
+
+  const moveAiCursorTo = useCallback(
+    async (x: number, y: number, label: string, token?: number) => {
+      setCursorPos({ x, y, label, active: true });
+      await sleep(420);
+      if (token !== undefined && runTokenRef.current !== token) return;
+    },
+    []
+  );
+
+  const executeWebSearch = useCallback(
+    async (query: string) => {
+      const cleaned = query.trim();
+      if (!cleaned) return;
+      setActiveApp('browser');
+      setBrowserQuery(cleaned);
+      setBrowserSearching(true);
+      try {
+        const resp = await fetch('/api/pc-control/step', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: 'web_search', query: cleaned }),
+        });
+        const data = (await resp.json()) as {
+          answer?: string;
+          citations?: SearchCitation[];
+          error?: string;
+        };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Arama başarısız oldu.');
+        }
+        const answer = data.answer || 'Sonuç bulunamadı.';
+        const citations = Array.isArray(data.citations) ? data.citations : [];
+        setBrowserAnswer(answer);
+        setBrowserCitations(citations);
+        workspaceRef.current = {
+          ...workspaceRef.current,
+          activeApp: 'browser',
+          browserQuery: cleaned,
+          browserAnswerPreview: answer.slice(0, 1400),
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Web araması başarısız oldu.';
+        setBrowserAnswer(`Arama hatası: ${msg}`);
+        setBrowserCitations([]);
+      } finally {
+        setBrowserSearching(false);
+      }
+    },
+    []
+  );
+
+  const handleRunCodeManual = useCallback(
+    (langOverride?: 'javascript' | 'html' | 'python', codeOverride?: string) => {
+      const lang = langOverride ?? codeLanguage;
+      const source = codeOverride ?? codeContent;
+      if (lang === 'javascript') {
+        const res = runSandboxedJavascript(source);
+        setCodeOutput(res.output);
+        setCodeOutputError(res.isError);
+        workspaceRef.current = {
+          ...workspaceRef.current,
+          activeApp: 'code',
+          codeLanguage: lang,
+          codePreview: source.slice(0, 1200),
+          codeOutputPreview: res.output.slice(0, 600),
+        };
+      } else if (lang === 'html') {
+        const out = 'HTML canlı önizleme güncellendi.';
+        setCodeOutput(out);
+        setCodeOutputError(false);
+        workspaceRef.current = {
+          ...workspaceRef.current,
+          activeApp: 'code',
+          codeLanguage: lang,
+          codePreview: source.slice(0, 1200),
+          codeOutputPreview: out,
+        };
+      } else {
+        const out = 'Python kodu düzenleyiciye yazıldı (tarayıcı içinde doğrudan JS/HTML çalıştırılabilir).';
+        setCodeOutput(out);
+        setCodeOutputError(false);
+        workspaceRef.current = {
+          ...workspaceRef.current,
+          activeApp: 'code',
+          codeLanguage: lang,
+          codePreview: source.slice(0, 1200),
+          codeOutputPreview: out,
+        };
+      }
+    },
+    [codeContent, codeLanguage]
+  );
+
+  const handleEvaluateCalc = useCallback(
+    (exprOverride?: string) => {
+      const expr = (exprOverride ?? calcExpression).trim();
+      if (!expr) return;
+      const evalRes = evaluateSafeMath(expr);
+      if (evalRes.ok) {
+        setCalcResult(evalRes.result);
+        setCalcError(null);
+        setCalcTape((prev) => [{ expr, res: evalRes.result }, ...prev.slice(0, 7)]);
+        workspaceRef.current = {
+          ...workspaceRef.current,
+          activeApp: 'calc',
+          calcExpression: expr,
+          calcResult: evalRes.result,
+        };
+      } else {
+        setCalcResult(evalRes.result);
+        setCalcError(evalRes.error || 'Geçersiz ifade.');
+      }
+    },
+    [calcExpression]
+  );
+
+  const executeOperatorAction = useCallback(
+    async (action: OperatorAction, token: number): Promise<string> => {
+      if (action.type === 'open_app') {
+        const app = action.app ?? 'browser';
+        const coords = WORKSPACE_APP_COORDS[app];
+        await moveAiCursorTo(coords.x, coords.y, `${app.toUpperCase()} açılıyor`, token);
+        if (runTokenRef.current !== token) return 'İptal edildi';
+        setActiveApp(app);
+        workspaceRef.current = { ...workspaceRef.current, activeApp: app };
+        return `Uygulama açıldı: ${app}`;
+      }
+
+      if (action.type === 'web_search') {
+        await moveAiCursorTo(16, 12, 'Tarayıcıya geçiliyor', token);
+        if (runTokenRef.current !== token) return 'İptal edildi';
+        setActiveApp('browser');
+        await moveAiCursorTo(48, 25, `Aranıyor: ${action.query}`, token);
+        if (runTokenRef.current !== token) return 'İptal edildi';
+        await executeWebSearch(action.query ?? '');
+        return `Web araması tamamlandı: "${action.query}"`;
+      }
+
+      if (action.type === 'write_note') {
+        await moveAiCursorTo(38, 12, 'Notlar açılıyor', token);
+        if (runTokenRef.current !== token) return 'İptal edildi';
+        setActiveApp('notes');
+        await moveAiCursorTo(52, 48, 'Not yazılıyor', token);
+        if (runTokenRef.current !== token) return 'İptal edildi';
+
+        const nextTitle = action.title?.trim() || noteTitle || 'Çalışma Notu';
+        const nextText = action.content ?? '';
+        setNoteTitle(nextTitle);
+        setNoteContent((prev) => {
+          const combined =
+            action.append && prev.trim() ? `${prev.trimEnd()}\n\n${nextText}` : nextText;
+          workspaceRef.current = {
+            ...workspaceRef.current,
+            activeApp: 'notes',
+            noteTitle: nextTitle,
+            notePreview: combined.slice(0, 1200),
+          };
+          return combined;
+        });
+        return `Not yazıldı: "${nextTitle}"`;
+      }
+
+      if (action.type === 'write_code') {
+        const lang = action.language ?? 'javascript';
+        const code = action.code ?? '';
+        await moveAiCursorTo(60, 12, 'Kod Stüdyosu açılıyor', token);
+        if (runTokenRef.current !== token) return 'İptal edildi';
+        setActiveApp('code');
+        await moveAiCursorTo(52, 44, `${lang.toUpperCase()} kodu yazılıyor`, token);
+        if (runTokenRef.current !== token) return 'İptal edildi';
+
+        setCodeLanguage(lang);
+        setCodeContent(code);
+        if (action.run !== false) {
+          await moveAiCursorTo(86, 25, 'Kod çalıştırılıyor', token);
+          if (runTokenRef.current !== token) return 'İptal edildi';
+          handleRunCodeManual(lang, code);
+        }
+        return `Kod yazıldı (${lang})${action.run !== false ? ' ve çalıştırıldı' : ''}`;
+      }
+
+      if (action.type === 'run_calc') {
+        const expr = action.expression ?? '';
+        await moveAiCursorTo(82, 12, 'Hesaplayıcı açılıyor', token);
+        if (runTokenRef.current !== token) return 'İptal edildi';
+        setActiveApp('calc');
+        await moveAiCursorTo(48, 30, `Hesaplanıyor: ${expr}`, token);
+        if (runTokenRef.current !== token) return 'İptal edildi';
+        setCalcExpression(expr);
+        handleEvaluateCalc(expr);
+        return `Hesaplandı: ${expr}`;
+      }
+
+      if (action.type === 'wait') {
+        await sleep(action.ms ?? 450);
+        return `Beklendi (${action.ms ?? 450} ms)`;
+      }
+
+      return action.summary || action.reason;
+    },
+    [executeWebSearch, handleEvaluateCalc, handleRunCodeManual, moveAiCursorTo, noteTitle]
+  );
+
+  const stopOperator = useCallback(() => {
+    runTokenRef.current += 1;
+    pausedRef.current = false;
+    setCursorPos((prev) => ({ ...prev, active: false }));
+    setStatus((prev) => (prev === 'done' ? 'done' : 'idle'));
+  }, []);
+
+  const startWorkspaceOperator = useCallback(
+    async (overridePrompt?: string) => {
+      const instruction = (overridePrompt ?? promptInput).trim();
+      if (instruction.length < 2) {
+        setErrorMessage('Ne yapılmasını istediğinizi kısaca yazın (ör. "dolar kuru").');
+        return;
+      }
+
+      if (overridePrompt) setPromptInput(overridePrompt);
+      setOperatorMode('workspace');
+      setErrorMessage(null);
+      setStatus('running');
+      pausedRef.current = false;
+      arbitratorRef.current = {
+        ...arbitratorRef.current,
+        ownerOverride: false,
+        resumeAtMs: null,
+      };
+      setOwnerOverrideRemaining(0);
+      setUnderstoodGoal(null);
+      setChecklist([]);
+      setTimeline([]);
+      setMobilePanel('stage');
+
+      const token = ++runTokenRef.current;
+      let executedCount = 0;
+      let localChecklist: OperatorChecklistItem[] = [];
+      const history: string[] = [];
+
+      appendTimeline({
+        kind: 'intent',
+        title: 'Görev başlatıldı',
+        detail: instruction,
+      });
+
+      try {
+        for (let turn = 0; turn < 10; turn += 1) {
+          const ok = await waitWhilePausedOrOwner(token);
+          if (!ok || runTokenRef.current !== token) return;
+
+          const resp = await fetch('/api/pc-control/step', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              kind: 'operator_turn',
+              instruction,
+              engineMode: engineModeRef.current,
+              executedCount,
+              currentChecklist: localChecklist,
+              workspace: workspaceRef.current,
+              history: history.slice(-12),
+            }),
+          });
+
+          const data = (await resp.json()) as {
+            understoodGoal?: string;
+            thought?: string;
+            checklist?: OperatorChecklistItem[];
+            actions?: OperatorAction[];
+            engine?: string;
+            latencyMs?: number;
+            error?: string;
+          };
+
+          if (runTokenRef.current !== token) return;
+          if (!resp.ok) {
+            throw new Error(data.error || 'Gemini operatör yanıtı alınamadı.');
+          }
+
+          if (data.understoodGoal) {
+            setUnderstoodGoal(data.understoodGoal);
+          }
+          if (Array.isArray(data.checklist) && data.checklist.length > 0) {
+            localChecklist = data.checklist;
+            setChecklist(data.checklist);
+          }
+
+          if (data.thought) {
+            appendTimeline({
+              kind: 'thought',
+              title: 'Düşünce',
+              detail: data.thought,
+              meta: `${data.engine ?? 'gemini'} · ${data.latencyMs ?? 0} ms`,
+            });
+          }
+
+          const actions = Array.isArray(data.actions) ? data.actions : [];
+          if (actions.length === 0) {
+            break;
+          }
+
+          if (actions.length === 1 && actions[0].type === 'done') {
+            appendTimeline({
+              kind: 'done',
+              title: 'Görev Tamamlandı',
+              detail: actions[0].summary || actions[0].reason,
+            });
+            setChecklist((prev) => prev.map((c) => ({ ...c, status: 'done' })));
+            setCursorPos((prev) => ({ ...prev, active: false }));
+            setStatus('done');
+            return;
+          }
+
+          for (const action of actions) {
+            const canProceed = await waitWhilePausedOrOwner(token);
+            if (!canProceed || runTokenRef.current !== token) return;
+
+            const outcome = await executeOperatorAction(action, token);
+            if (runTokenRef.current !== token) return;
+
+            executedCount += 1;
+            const summaryLine = `${action.type}: ${action.reason} -> ${outcome}`;
+            history.push(summaryLine);
+            appendTimeline({
+              kind: 'action',
+              title: action.reason,
+              detail: outcome,
+            });
+          }
+        }
+
+        if (runTokenRef.current === token) {
+          setCursorPos((prev) => ({ ...prev, active: false }));
+          setStatus('done');
+          appendTimeline({
+            kind: 'done',
+            title: 'Oturum Tamamlandı',
+            detail: 'Tüm adımlar uygulandı.',
+          });
+        }
+      } catch (err) {
+        if (runTokenRef.current !== token) return;
+        const msg = err instanceof Error ? err.message : 'Operatör beklenmeyen bir hata aldı.';
+        setErrorMessage(msg);
+        setStatus('error');
+        setCursorPos((prev) => ({ ...prev, active: false }));
+        appendTimeline({
+          kind: 'error',
+          title: 'Hata',
+          detail: msg,
+        });
+      }
+    },
+    [appendTimeline, executeOperatorAction, promptInput, waitWhilePausedOrOwner]
+  );
+
+  // Real physical mouse movement inside workspace pauses AI immediately
+  const handleWorkspaceMouseMove = useCallback(() => {
+    if (status !== 'running' || operatorMode !== 'workspace') return;
+    const wasOverridden = arbitratorRef.current.ownerOverride;
+    arbitratorRef.current = applyOwnerInput(arbitratorRef.current, Date.now());
+    setOwnerOverrideRemaining(arbitratorRef.current.resumeDelayMs / 1000);
+    if (!wasOverridden) {
+      appendTimeline({
+        kind: 'owner',
+        title: 'Fare hareketin algılandı',
+        detail: `Kontrol ${resumeDelaySec} sn boyunca sana bırakıldı.`,
+      });
+    }
+  }, [appendTimeline, operatorMode, resumeDelaySec, status]);
+
+  const handleReleaseToAiNow = useCallback(() => {
+    arbitratorRef.current = {
+      ...arbitratorRef.current,
+      ownerOverride: false,
+      resumeAtMs: null,
+    };
+    setOwnerOverrideRemaining(0);
+  }, []);
+
+  // --- Live Screen-Share Copilot ---
+  const stopScreenShare = useCallback(() => {
+    screenLoopTokenRef.current += 1;
+    setScreenAutoFollow(false);
+    setScreenActive(false);
+    setScreenAnalyzing(false);
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
     }
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
-    setScreenShareActive(false);
   }, []);
-
-  const abortPendingWaiters = useCallback((reason: string) => {
-    if (captureRejecterRef.current) {
-      captureRejecterRef.current(new Error(reason));
-      captureResolverRef.current = null;
-      captureRejecterRef.current = null;
-    }
-    if (actionResolverRef.current) {
-      actionResolverRef.current('deferred');
-      actionResolverRef.current = null;
-    }
-  }, []);
-
-  const disconnectAll = useCallback(
-    (logMessage?: string) => {
-      runTokenRef.current += 1;
-      pausedRef.current = false;
-      ownerOverrideRef.current = false;
-      setOwnerOverrideRemaining(0);
-      abortPendingWaiters('Bağlantı kapatıldı.');
-
-      if (wsRef.current) {
-        try {
-          wsRef.current.onclose = null;
-          wsRef.current.close();
-        } catch {
-          // ignore close errors
-        }
-        wsRef.current = null;
-      }
-      stopScreenShare();
-      setAgentConnected(false);
-      setScreenshotBase64(null);
-      setLastPointer(null);
-      setStepCount(0);
-      setMode('disconnected');
-      if (logMessage) appendLog('info', logMessage);
-    },
-    [abortPendingWaiters, appendLog, stopScreenShare]
-  );
 
   useEffect(() => {
     return () => {
       runTokenRef.current += 1;
-      if (wsRef.current) {
-        wsRef.current.onclose = null;
-        wsRef.current.close();
-      }
+      screenLoopTokenRef.current += 1;
       if (mediaStreamRef.current) {
-        for (const track of mediaStreamRef.current.getTracks()) {
-          track.stop();
-        }
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
   }, []);
 
-  const handleDownloadAgent = () => {
-    const content = generateDesktopAgentPythonScript(resumeDelaySec);
-    const blob = new Blob([content], { type: 'text/x-python;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'rj_helyume_desktop_agent.py';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    appendLog('info', 'rj_helyume_desktop_agent.py indirildi.');
-  };
-
-  const handleCopyInstall = async () => {
-    try {
-      await navigator.clipboard.writeText(INSTALL_CMD);
-      setCopiedInstall(true);
-      window.setTimeout(() => setCopiedInstall(false), 1800);
-    } catch {
-      setCopiedInstall(false);
-    }
-  };
-
-  const handleDelayChange = (seconds: number) => {
-    setResumeDelaySec(seconds);
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'set_delay', seconds }));
-      appendLog('info', `Fare bırakma süresi ${seconds} sn olarak güncellendi.`);
-    }
-  };
-
-  const requestCapture = useCallback((): Promise<{
-    imageBase64: string;
-    width: number;
-    height: number;
-    cursorX?: number;
-    cursorY?: number;
-  }> => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error('Yerel ajan bağlı değil.'));
-    }
-    return new Promise((resolve, reject) => {
-      const timeoutId = window.setTimeout(() => {
-        if (captureRejecterRef.current) {
-          captureResolverRef.current = null;
-          captureRejecterRef.current = null;
-          reject(new Error('Ekran görüntüsü alınırken zaman aşımı oluştu.'));
-        }
-      }, 10000);
-
-      captureResolverRef.current = (frame) => {
-        window.clearTimeout(timeoutId);
-        captureResolverRef.current = null;
-        captureRejecterRef.current = null;
-        resolve(frame);
-      };
-      captureRejecterRef.current = (err) => {
-        window.clearTimeout(timeoutId);
-        captureResolverRef.current = null;
-        captureRejecterRef.current = null;
-        reject(err);
-      };
-
-      ws.send(JSON.stringify({ type: 'capture' }));
-    });
-  }, []);
-
-  const sendOsAction = useCallback((action: DesktopAction): Promise<'done' | 'deferred'> => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error('Yerel ajan bağlantısı koptu.'));
-    }
-    return new Promise((resolve) => {
-      const timeoutId = window.setTimeout(() => {
-        if (actionResolverRef.current) {
-          actionResolverRef.current = null;
-          resolve('done');
-        }
-      }, 12000);
-
-      actionResolverRef.current = (status) => {
-        window.clearTimeout(timeoutId);
-        actionResolverRef.current = null;
-        resolve(status);
-      };
-
-      ws.send(JSON.stringify({ type: 'action', action }));
-    });
-  }, []);
-
-  const handleManualRefreshCapture = async () => {
-    if (!agentConnected) return;
-    try {
-      const frame = await requestCapture();
-      setScreenshotBase64(frame.imageBase64);
-      setScreenSize({ width: frame.width, height: frame.height });
-    } catch (err) {
-      appendLog('error', (err as Error).message || 'Ekran görüntüsü alınamadı.');
-    }
-  };
-
-  const handleConnectAgent = () => {
-    setConnectionError(null);
-    const trimmedUrl = wsUrl.trim();
-    const trimmedToken = pairingToken.trim();
-
-    if (!isSafeLocalAgentUrl(trimmedUrl)) {
-      setConnectionError(
-        'Güvenlik gereği yalnızca yerel adreslere (ws://127.0.0.1:8765 veya ws://localhost:8765) bağlanılabilir.'
-      );
-      return;
-    }
-    if (!trimmedToken) {
-      setConnectionError(
-        'Lütfen terminalde ajanın ürettiği eşleştirme kodunu girin.'
-      );
-      return;
-    }
-
-    disconnectAll();
-    setMode('connecting');
-
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(trimmedUrl);
-    } catch {
-      setMode('disconnected');
-      setConnectionError('WebSocket bağlantısı başlatılamadı. Adresi kontrol edin.');
-      return;
-    }
-
-    wsRef.current = ws;
-    let authenticated = false;
-
-    const isEmbeddedFrame = (() => {
-      try {
-        return window.self !== window.top;
-      } catch {
-        return true;
-      }
-    })();
-
-    const connectTimer = window.setTimeout(() => {
-      if (!authenticated) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        setMode('disconnected');
-        setConnectionError(
-          isEmbeddedFrame
-            ? 'Önizleme çerçevesi yerel bilgisayara bağlantıyı engelliyor olabilir. Aşağıdaki "Yeni Sekmede Aç" bağlantısından RJ-Helyume\'yi kendi sekmesinde açıp tekrar dene.'
-            : 'Yerel ajana ulaşılamadı. Siyah pencerede "py Downloads\\rj_helyume_desktop_agent.py" çalıştığından ve eşleştirme kodunun doğru olduğundan emin ol.'
-        );
-      }
-    }, 6000);
-
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'auth', token: trimmedToken }));
-    };
-
-    ws.onmessage = (event) => {
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-
-      const mtype = String(msg.type || '');
-
-      if (mtype === 'ready') {
-        window.clearTimeout(connectTimer);
-        authenticated = true;
-        const w = Number(msg.width) || 1920;
-        const h = Number(msg.height) || 1080;
-        const ver = typeof msg.version === 'string' ? msg.version : '1.0';
-        setAgentVersion(ver);
-        setScreenSize({ width: w, height: h });
-        setAgentConnected(true);
-        setMode('ready');
-        setConnectionError(null);
-        appendLog(
-          'info',
-          ver === DESKTOP_AGENT_VERSION
-            ? `Ana PC bağlandı (${w}×${h}) · Türkçe Q aktif.`
-            : `Ana PC bağlandı (${w}×${h}) · Daha hızlı Türkçe Q için v${DESKTOP_AGENT_VERSION} ajanını indirmeni öneririz.`,
-          `v${ver}`
-        );
-        ws.send(JSON.stringify({ type: 'set_delay', seconds: resumeDelayRef.current }));
-        ws.send(JSON.stringify({ type: 'capture' }));
-      } else if (mtype === 'screenshot') {
-        const imageBase64 = typeof msg.imageBase64 === 'string' ? msg.imageBase64 : '';
-        const width = Number(msg.width) || screenSizeRef.current.width;
-        const height = Number(msg.height) || screenSizeRef.current.height;
-        const cursorX = typeof msg.cursorX === 'number' ? msg.cursorX : undefined;
-        const cursorY = typeof msg.cursorY === 'number' ? msg.cursorY : undefined;
-        if (imageBase64) {
-          setScreenshotBase64(imageBase64);
-          setScreenSize({ width, height });
-          if (captureResolverRef.current) {
-            captureResolverRef.current({ imageBase64, width, height, cursorX, cursorY });
-          }
-        }
-      } else if (mtype === 'owner_override') {
-        const active = Boolean(msg.active);
-        const rem = Math.max(0, Number(msg.remainingSec) || 0);
-        if (active) {
-          const wasActive = ownerOverrideRef.current;
-          ownerOverrideRef.current = true;
-          setOwnerOverrideRemaining(rem);
-          setMode((prev) => (prev === 'running' ? 'owner_override' : prev));
-          if (!wasActive) {
-            appendLog('owner', 'Fare hareketi algılandı — kontrol ana kullanıcıya bırakıldı.');
-          }
-        } else {
-          ownerOverrideRef.current = false;
-          setOwnerOverrideRemaining(0);
-          setMode((prev) => (prev === 'owner_override' ? 'running' : prev));
-          appendLog('info', 'Fare bırakıldı — RJ-Helyume kaldığı yerden devam ediyor.');
-        }
-      } else if (mtype === 'action_done') {
-        if (actionResolverRef.current) {
-          actionResolverRef.current('done');
-        }
-      } else if (mtype === 'action_deferred') {
-        if (actionResolverRef.current) {
-          actionResolverRef.current('deferred');
-        }
-      } else if (mtype === 'error') {
-        const errMsg =
-          typeof msg.message === 'string' && msg.message.trim()
-            ? msg.message.trim()
-            : 'Yerel ajan hatası oluştu.';
-        if (!authenticated) {
-          window.clearTimeout(connectTimer);
-          setConnectionError(errMsg);
-          setMode('disconnected');
-        }
-        appendLog('error', errMsg);
-      }
-    };
-
-    ws.onerror = () => {
-      if (!authenticated) {
-        window.clearTimeout(connectTimer);
-        setMode('disconnected');
-        setConnectionError(
-          isEmbeddedFrame
-            ? 'Önizleme çerçevesi (iframe) tarayıcı güvenliği nedeniyle yerel bilgisayara (127.0.0.1) bağlantıyı engelliyor. RJ-Helyume\'yi kendi sekmesinde açıp tekrar "Ana PC\'ye Bağlan" butonuna bas.'
-            : 'Yerel ajana bağlanılamadı. Siyah pencerede ajanın açık olduğunu, eşleştirme kodunun birebir aynı olduğunu (sıfır 0 ile O harfine dikkat) ve tarayıcının "Yerel ağ" iznini engellemediğini kontrol et.'
-        );
-      }
-    };
-
-    ws.onclose = () => {
-      window.clearTimeout(connectTimer);
-      if (authenticated) {
-        runTokenRef.current += 1;
-        abortPendingWaiters('Bağlantı kesildi.');
-        setAgentConnected(false);
-        setMode('disconnected');
-        ownerOverrideRef.current = false;
-        setOwnerOverrideRemaining(0);
-        appendLog('info', 'Yerel ajan bağlantısı kapatıldı.');
-      }
-    };
-  };
-
-  const handleStartScreenShareOnly = async () => {
-    setConnectionError(null);
+  const startScreenShare = useCallback(async () => {
+    setScreenError(null);
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      setConnectionError('Bu tarayıcı ekran paylaşımını desteklemiyor. Chrome veya Edge kullanın.');
+      setScreenError('Bu tarayıcı sekmesinde ekran paylaşımı desteklenmiyor.');
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: 10 },
+        audio: false,
+      });
       mediaStreamRef.current = stream;
-      setScreenShareActive(true);
       const track = stream.getVideoTracks()[0];
       if (track) {
         track.onended = () => {
           stopScreenShare();
-          appendLog('info', 'Ekran izleme sonlandırıldı.');
         };
       }
+      setScreenActive(true);
+      setOperatorMode('screen_copilot');
+      setMobilePanel('stage');
       window.setTimeout(() => {
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
+          void videoRef.current.play().catch(() => {});
         }
-      }, 30);
-      appendLog('info', 'Ekran izleme başlatıldı (salt okunur — kontrol için yerel ajan gerekli).');
-    } catch {
-      setConnectionError('Ekran paylaşımı iptal edildi veya izin verilmedi.');
-    }
-  };
-
-  const waitWhileBlocked = useCallback(async (token: number): Promise<boolean> => {
-    while (ownerOverrideRef.current || pausedRef.current) {
-      if (runTokenRef.current !== token) return false;
-      await new Promise((resolve) => window.setTimeout(resolve, 150));
-    }
-    return runTokenRef.current === token;
-  }, []);
-
-  const handleRunCommand = async (rawInstruction?: string) => {
-    const instruction = (rawInstruction ?? commandInput).trim();
-    if (!agentConnected || instruction.length < 2) return;
-    if (rawInstruction) setCommandInput(rawInstruction);
-
-    const token = runTokenRef.current + 1;
-    runTokenRef.current = token;
-    pausedRef.current = false;
-    historyRef.current = [];
-    setStepCount(0);
-    setMode(ownerOverrideRef.current ? 'owner_override' : 'running');
-    appendLog('info', `Görev başlatıldı: "${instruction}"`);
-
-    try {
-      let executedSteps = 0;
-      let pendingDoneVerify = false;
-      const maxSteps = stepLimitRef.current;
-
-      while (executedSteps < maxSteps) {
-        if (!(await waitWhileBlocked(token))) return;
-
-        const frame = await requestCapture();
-        if (runTokenRef.current !== token) return;
-        setScreenshotBase64(frame.imageBase64);
-        setScreenSize({ width: frame.width, height: frame.height });
-
-        const resp = await fetch('/api/pc-control/step', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            instruction,
-            screenshotBase64: frame.imageBase64,
-            screenWidth: frame.width,
-            screenHeight: frame.height,
-            cursorX: frame.cursorX,
-            cursorY: frame.cursorY,
-            executedSteps,
-            verifyCompletion: pendingDoneVerify,
-            history: historyRef.current.slice(-14),
-            engineMode: engineModeRef.current,
-          }),
-        });
-
-        if (runTokenRef.current !== token) return;
-        const data = (await resp.json()) as {
-          action?: unknown;
-          actions?: unknown;
-          observation?: string;
-          engine?: string;
-          latencyMs?: number;
-          error?: string;
-        };
-        if (!resp.ok || (!data.actions && !data.action)) {
-          throw new Error(data.error || 'Bir sonraki adım planlanamadı.');
-        }
-
-        const batch = sanitizeDesktopActions(data.actions ?? data.action, 3);
-        const engineLabel =
-          data.engine === 'gemini-helium'
-            ? 'Helium'
-            : data.engine === 'gemini-4-hydrogen'
-              ? 'Hydrogen'
-              : 'Flash Lite';
-        const metaLabel =
-          typeof data.latencyMs === 'number'
-            ? `${engineLabel} · ${(data.latencyMs / 1000).toFixed(1)} sn`
-            : engineLabel;
-
-        let lastActionType: DesktopAction['type'] = 'wait';
-        let lastKey: string | undefined;
-        let wasDeferred = false;
-
-        for (let i = 0; i < batch.length; i += 1) {
-          const action = batch[i];
-          if (action.type === 'done') {
-            if (!pendingDoneVerify) {
-              // First time Gemini claims completion: wait briefly and double-check on a fresh screenshot
-              pendingDoneVerify = true;
-              appendLog(
-                'info',
-                `Doğrulanıyor: ${action.evidence || action.reason || 'Ekran durumu kontrol ediliyor...'}`,
-                metaLabel
-              );
-              await new Promise((resolve) => window.setTimeout(resolve, 650));
-              break;
-            }
-            setLastPointer(null);
-            setMode('completed');
-            appendLog(
-              'done',
-              action.reason || 'Görev doğrulandı ve tamamlandı.',
-              i === 0 ? metaLabel : undefined
-            );
-            return;
-          }
-
-          pendingDoneVerify = false;
-          if (!(await waitWhileBlocked(token))) return;
-
-          executedSteps += 1;
-          setStepCount(executedSteps);
-          lastActionType = action.type;
-          lastKey = action.key;
-
-          if (typeof action.x === 'number' && typeof action.y === 'number') {
-            setLastPointer({ x: action.x, y: action.y, label: action.reason });
-          } else {
-            setLastPointer(null);
-          }
-
-          appendLog('action', `${executedSteps}. ${action.reason}`, i === 0 ? metaLabel : undefined);
-          const status = await sendOsAction(action);
-          if (runTokenRef.current !== token) return;
-
-          if (status === 'deferred') {
-            wasDeferred = true;
-            break;
-          }
-
-          const actionTarget = action.text
-            ? `("${action.text.slice(0, 40)}")`
-            : action.key
-              ? `(${action.key})`
-              : typeof action.x === 'number' && typeof action.y === 'number'
-                ? `(${action.x},${action.y})`
-                : '';
-
-          historyRef.current = [
-            ...historyRef.current.slice(-13),
-            `${action.type}${actionTarget}: ${action.reason}`,
-          ];
-
-          if (executedSteps >= maxSteps) break;
-        }
-
-        if (wasDeferred) continue;
-
-        const settleMs =
-          lastActionType === 'wait'
-            ? 80
-            : lastActionType === 'hotkey' ||
-                lastActionType === 'double_click' ||
-                (lastActionType === 'key' && lastKey === 'enter')
-              ? 750
-              : 280;
-        await new Promise((resolve) => window.setTimeout(resolve, settleMs));
-      }
-
-      if (runTokenRef.current === token) {
-        setMode('completed');
-        appendLog('info', `Güvenlik sınırı olan ${maxSteps} adıma ulaşıldı ve durduruldu.`);
-      }
+      }, 60);
     } catch (err) {
-      if (runTokenRef.current === token) {
-        setMode(agentConnected ? 'ready' : 'disconnected');
-        appendLog('error', (err as Error).message || 'Komut yürütülürken hata oluştu.');
+      const msg =
+        err instanceof Error && err.name === 'NotAllowedError'
+          ? 'Ekran paylaşımı izni verilmedi.'
+          : 'Ekran paylaşımı başlatılamadı.';
+      setScreenError(msg);
+    }
+  }, [stopScreenShare]);
+
+  const analyzeCurrentScreenFrame = useCallback(async (): Promise<boolean> => {
+    const instruction = promptInput.trim();
+    if (instruction.length < 2) {
+      setScreenError('Önce sol kutuya ekranda ne yapmak istediğinizi kısaca yazın.');
+      return false;
+    }
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || !video.videoWidth) {
+      setScreenError('Ekran akışı henüz hazır değil, 1 saniye sonra tekrar deneyin.');
+      return false;
+    }
+
+    setScreenError(null);
+    setScreenAnalyzing(true);
+    try {
+      const maxWidth = 1280;
+      const scale = Math.min(1, maxWidth / video.videoWidth);
+      const width = Math.max(320, Math.round(video.videoWidth * scale));
+      const height = Math.max(180, Math.round(video.videoHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Ekran karesi işlenemedi.');
+      ctx.drawImage(video, 0, 0, width, height);
+      const base64 = canvas.toDataURL('image/jpeg', 0.72);
+
+      const resp = await fetch('/api/pc-control/step', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'screen_copilot',
+          instruction,
+          screenshotBase64: base64,
+          screenWidth: video.videoWidth,
+          screenHeight: video.videoHeight,
+          engineMode: engineModeRef.current,
+          history: timeline
+            .filter((t) => t.kind === 'action' || t.kind === 'thought')
+            .slice(-6)
+            .map((t) => t.detail || t.title),
+        }),
+      });
+
+      const data = (await resp.json()) as {
+        guidance?: ScreenCopilotGuidance;
+        engine?: string;
+        latencyMs?: number;
+        error?: string;
+      };
+      if (!resp.ok || !data.guidance) {
+        throw new Error(data.error || 'Ekran analizi başarısız oldu.');
       }
+
+      setScreenGuidance(data.guidance);
+      setUnderstoodGoal(data.guidance.understoodGoal);
+      appendTimeline({
+        kind: data.guidance.completed ? 'done' : 'action',
+        title: data.guidance.targetLabel || 'Ekran Rehberi',
+        detail: data.guidance.stepInstruction,
+        meta: `${data.engine ?? 'gemini'} · ${data.latencyMs ?? 0} ms`,
+      });
+      return !data.guidance.completed;
+    } catch (err) {
+      setScreenError(err instanceof Error ? err.message : 'Ekran analizi hatası.');
+      return false;
+    } finally {
+      setScreenAnalyzing(false);
+    }
+  }, [appendTimeline, promptInput, timeline]);
+
+  const toggleScreenAutoFollow = useCallback(async () => {
+    if (screenAutoFollow) {
+      screenLoopTokenRef.current += 1;
+      setScreenAutoFollow(false);
+      return;
+    }
+    const token = ++screenLoopTokenRef.current;
+    setScreenAutoFollow(true);
+    while (screenLoopTokenRef.current === token) {
+      const keepGoing = await analyzeCurrentScreenFrame();
+      if (!keepGoing || screenLoopTokenRef.current !== token) {
+        setScreenAutoFollow(false);
+        break;
+      }
+      await sleep(3200);
+    }
+  }, [analyzeCurrentScreenFrame, screenAutoFollow]);
+
+  const handleCopyNote = async () => {
+    if (!noteContent) return;
+    try {
+      await navigator.clipboard.writeText(noteContent);
+      setCopiedNote(true);
+      window.setTimeout(() => setCopiedNote(false), 1800);
+    } catch {
+      // Clipboard blocked
     }
   };
 
-  const handleTogglePause = () => {
-    if (mode === 'running') {
-      pausedRef.current = true;
-      setMode('paused');
-      appendLog('info', 'Kontrol kullanıcı tarafından duraklatıldı.');
-    } else if (mode === 'paused') {
-      pausedRef.current = false;
-      setMode(ownerOverrideRef.current ? 'owner_override' : 'running');
-      appendLog('info', 'Kontrol devam ettiriliyor.');
-    }
+  const handleDownloadNote = () => {
+    const safeTitle = (noteTitle || 'not').toLowerCase().replace(/[^a-z0-9ğüşiöç_-]+/gi, '-');
+    const blob = new Blob([noteContent], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeTitle || 'helyume-not'}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
-  const handleStop = () => {
-    runTokenRef.current += 1;
-    pausedRef.current = false;
-    abortPendingWaiters('Kullanıcı tarafından durduruldu.');
-    setLastPointer(null);
-    setMode(agentConnected ? 'ready' : 'disconnected');
-    appendLog('info', 'Görev durduruldu.');
-  };
-
-  const isRunningLike = mode === 'running' || mode === 'owner_override' || mode === 'paused';
-  const progressRatio =
-    resumeDelaySec > 0 ? Math.max(0, Math.min(1, ownerOverrideRemaining / resumeDelaySec)) : 0;
-
-  let statusLabel = 'Ana PC Bağlı Değil';
-  let statusDotClass = 'bg-[#8E918F]';
-  if (mode === 'connecting') {
-    statusLabel = 'Bağlanıyor...';
-    statusDotClass = 'bg-[#FDD663] animate-pulse';
-  } else if (mode === 'ready') {
-    statusLabel = agentVersion ? `Ana PC Hazır · v${agentVersion}` : 'Ana PC Hazır';
-    statusDotClass = 'bg-[#81C995]';
-  } else if (mode === 'running') {
-    statusLabel = `RJ-Helyume Kontrol Ediyor${stepCount ? ` · ${stepCount}` : ''}`;
-    statusDotClass = 'bg-[#A8C7FA] animate-pulse';
-  } else if (mode === 'owner_override') {
-    statusLabel = `Fare Sende — ${ownerOverrideRemaining.toFixed(1)} sn`;
-    statusDotClass = 'bg-[#FDD663]';
-  } else if (mode === 'paused') {
-    statusLabel = 'Duraklatıldı';
-    statusDotClass = 'bg-[#F28B82]';
-  } else if (mode === 'completed') {
-    statusLabel = 'Tamamlandı';
-    statusDotClass = 'bg-[#81C995]';
-  } else if (screenShareActive) {
-    statusLabel = 'Yalnızca Ekran İzleme';
-    statusDotClass = 'bg-[#A8C7FA]';
-  }
+  const isRunning = status === 'running';
 
   return (
-    <div className="flex h-full w-full flex-col bg-[#131314] text-[#E3E3E3] overflow-hidden">
-      {/* Top Control Strip */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#131314] px-3 sm:px-5 py-2.5">
-        <div className="flex items-center gap-2 min-w-0">
+    <div className="flex h-full flex-col overflow-hidden bg-[#131314] text-[#E3E3E3]">
+      {/* Header Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#17181A] px-3 py-2.5 sm:px-5">
+        <div className="flex items-center gap-2.5">
           <button
             type="button"
             onClick={() => {
-              disconnectAll();
+              stopOperator();
+              stopScreenShare();
               onBackToChat();
             }}
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium text-[#C4C7C5] hover:bg-[#282A2C] hover:text-[#E3E3E3] transition-colors cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-[#E3E3E3] transition-colors hover:bg-white/[0.08]"
           >
-            <ArrowLeft className="w-4 h-4" />
-            <span>Sohbet</span>
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Sohbete Dön</span>
           </button>
 
-          <div className="inline-flex items-center gap-2 rounded-full bg-[#1E1F20] border border-white/[0.08] px-3 py-1.5 text-[12px] font-medium text-[#E3E3E3] min-w-0">
-            <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} />
-            <span className="truncate">{statusLabel}</span>
+          <div className="flex items-center gap-2">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#A8C7FA]/15 text-[#A8C7FA]">
+              <Bot className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-sm font-semibold tracking-tight text-white">
+                  RJ-Helyume Operator
+                </h1>
+                <span className="hidden rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 sm:inline-block">
+                  Kurulumsuz · Gemini 4
+                </span>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-          <div className="hidden md:inline-flex items-center gap-1.5 rounded-full bg-[#1E1F20] border border-white/[0.08] px-2.5 py-1 text-[11.5px] font-medium text-[#C4C7C5]">
-            <Keyboard className="w-3.5 h-3.5 text-[#81C995]" />
-            <span>Türkçe Q</span>
-          </div>
-
-          {/* Gemini Engine Toggle */}
-          <div className="inline-flex items-center gap-0.5 rounded-full bg-[#1E1F20] border border-white/[0.08] p-0.5 text-[11.5px]">
+        {/* Mode + Engine + Yield Controls */}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Workspace vs Screen Copilot */}
+          <div className="inline-flex rounded-lg border border-white/[0.1] bg-[#1E1F20] p-0.5">
             <button
               type="button"
-              onClick={() => setEngineMode('fast')}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition-colors cursor-pointer ${
-                engineMode === 'fast'
-                  ? 'bg-[#282A2C] text-[#A8C7FA]'
-                  : 'text-[#C4C7C5] hover:text-[#E3E3E3]'
+              onClick={() => setOperatorMode('workspace')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                operatorMode === 'workspace'
+                  ? 'bg-[#A8C7FA] text-[#131314]'
+                  : 'text-[#C4C7C5] hover:text-white'
               }`}
-              title="Gemini 3.5 Flash Lite — en hızlı"
             >
-              <Zap className="w-3 h-3" />
-              <span>Hızlı</span>
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Çalışma Alanı</span>
             </button>
             <button
               type="button"
-              onClick={() => setEngineMode('smart')}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition-colors cursor-pointer ${
-                engineMode === 'smart'
-                  ? 'bg-[#282A2C] text-[#A8C7FA]'
-                  : 'text-[#C4C7C5] hover:text-[#E3E3E3]'
+              onClick={() => setOperatorMode('screen_copilot')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                operatorMode === 'screen_copilot'
+                  ? 'bg-[#A8C7FA] text-[#131314]'
+                  : 'text-[#C4C7C5] hover:text-white'
               }`}
-              title="Gemini Helium — daha yüksek doğruluk"
             >
-              <Sparkles className="w-3 h-3" />
-              <span>Akıllı</span>
+              <MonitorUp className="h-3.5 w-3.5" />
+              <span>Canlı Ekranım</span>
             </button>
           </div>
 
-          {/* Step Limit Selector */}
-          <div className="hidden sm:inline-flex items-center gap-0.5 rounded-full bg-[#1E1F20] border border-white/[0.08] p-0.5 text-[11.5px]">
-            <span className="pl-2 pr-1 text-[#8E918F]">Adım:</span>
-            {STEP_LIMIT_OPTIONS.map((limit) => (
-              <button
-                key={limit}
-                type="button"
-                onClick={() => setStepLimit(limit)}
-                className={`rounded-full px-2 py-1 font-medium transition-colors cursor-pointer ${
-                  stepLimit === limit
-                    ? 'bg-[#282A2C] text-[#A8C7FA]'
-                    : 'text-[#C4C7C5] hover:text-[#E3E3E3]'
-                }`}
-              >
-                {limit}
-              </button>
-            ))}
+          {/* Engine Selector */}
+          <div className="hidden items-center rounded-lg border border-white/[0.1] bg-[#1E1F20] p-0.5 sm:inline-flex">
+            <button
+              type="button"
+              onClick={() => setEngineMode('claude_like')}
+              className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                engineMode === 'claude_like'
+                  ? 'bg-white/[0.12] text-white'
+                  : 'text-[#9AA0A6] hover:text-white'
+              }`}
+            >
+              Derin (Hydrogen)
+            </button>
+            <button
+              type="button"
+              onClick={() => setEngineMode('balanced')}
+              className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                engineMode === 'balanced'
+                  ? 'bg-white/[0.12] text-white'
+                  : 'text-[#9AA0A6] hover:text-white'
+              }`}
+            >
+              Dengeli (Helium)
+            </button>
           </div>
 
-          <div className="inline-flex items-center gap-0.5 rounded-full bg-[#1E1F20] border border-white/[0.08] p-0.5 text-[11.5px]">
-            <span className="hidden xl:inline pl-2 pr-1 text-[#8E918F]">Bırakma:</span>
+          {/* Mouse Yield Delay */}
+          <div className="hidden items-center gap-1 rounded-lg border border-white/[0.1] bg-[#1E1F20] px-2 py-1 text-[11px] text-[#C4C7C5] md:inline-flex">
+            <Hand className="h-3 w-3 text-[#A8C7FA]" />
+            <span>Bırakma:</span>
             {DELAY_OPTIONS.map((sec) => (
               <button
                 key={sec}
                 type="button"
-                onClick={() => handleDelayChange(sec)}
-                className={`rounded-full px-2 py-1 font-medium transition-colors cursor-pointer ${
+                onClick={() => setResumeDelaySec(sec)}
+                className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
                   resumeDelaySec === sec
-                    ? 'bg-[#282A2C] text-[#A8C7FA]'
-                    : 'text-[#C4C7C5] hover:text-[#E3E3E3]'
+                    ? 'bg-[#A8C7FA]/20 text-[#A8C7FA]'
+                    : 'text-[#9AA0A6] hover:text-white'
                 }`}
               >
-                {sec} sn
+                {sec}s
               </button>
             ))}
           </div>
+        </div>
+      </header>
 
+      {/* Mobile Switcher (Agent vs Stage) */}
+      <div className="flex border-b border-white/[0.08] bg-[#17181A] px-3 py-1.5 lg:hidden">
+        <div className="grid w-full grid-cols-2 gap-1 rounded-lg bg-[#1E1F20] p-0.5">
           <button
             type="button"
-            onClick={handleDownloadAgent}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[#1E1F20] hover:bg-[#282A2C] border border-white/[0.08] px-3 py-1.5 text-[12px] font-medium text-[#E3E3E3] transition-colors cursor-pointer whitespace-nowrap"
+            onClick={() => setMobilePanel('agent')}
+            className={`rounded-md py-1.5 text-xs font-medium ${
+              mobilePanel === 'agent' ? 'bg-[#A8C7FA] text-[#131314]' : 'text-[#C4C7C5]'
+            }`}
           >
-            <Download className="w-3.5 h-3.5 text-[#A8C7FA]" />
-            <span>Ajan v{DESKTOP_AGENT_VERSION}</span>
+            Komut & Muhakeme
           </button>
-
-          {(agentConnected || screenShareActive) && (
-            <>
-              <button
-                type="button"
-                onClick={() => setShowMobileHistory((v) => !v)}
-                aria-label="İşlem geçmişi"
-                className="inline-flex lg:hidden items-center justify-center rounded-full bg-[#1E1F20] hover:bg-[#282A2C] border border-white/[0.08] w-8 h-8 text-[#C4C7C5] cursor-pointer"
-              >
-                <History className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => disconnectAll('Bağlantı kullanıcı tarafından kesildi.')}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#1E1F20] hover:bg-[#3A2223] border border-white/[0.08] px-3 py-1.5 text-[12px] font-medium text-[#F28B82] transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Unplug className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Kes</span>
-              </button>
-            </>
-          )}
+          <button
+            type="button"
+            onClick={() => setMobilePanel('stage')}
+            className={`rounded-md py-1.5 text-xs font-medium ${
+              mobilePanel === 'stage' ? 'bg-[#A8C7FA] text-[#131314]' : 'text-[#C4C7C5]'
+            }`}
+          >
+            {operatorMode === 'workspace' ? 'Çalışma Alanı' : 'Canlı Ekran'}
+          </button>
         </div>
       </div>
 
-      {/* Main Content */}
-      <div className="relative flex flex-1 min-h-0 overflow-hidden">
-        {!agentConnected && !screenShareActive ? (
-          /* Disconnected Real-PC Setup View (No fake OS desktop!) */
-          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-10">
-            <div className="mx-auto w-full max-w-[680px]">
-              <div className="rounded-3xl bg-[#1E1F20] border border-white/[0.08] p-5 sm:p-8 shadow-xl">
-                <div className="flex items-start gap-4">
-                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#282A2C] text-[#A8C7FA]">
-                    <Monitor className="w-6 h-6" />
-                  </div>
-                  <div className="min-w-0">
-                    <h1 className="font-display text-xl sm:text-2xl font-medium text-[#F1F3F4]">
-                      Ana PC Kontrol Merkezi
-                    </h1>
-                    <p className="mt-1.5 text-[13.5px] leading-relaxed text-[#C4C7C5]">
-                      Tarayıcı güvenliği gereği web sayfaları işletim sistemi faresini doğrudan
-                      oynatamaz. Gerçek ana bilgisayarına erişim ve fareyi oynattığında kontrolün
-                      anında sana bırakılması için hafif yerel ajanı çalıştırıp eşleştir.
-                    </p>
-                  </div>
+      {/* Main Split Workspace */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[380px_minmax(0,1fr)]">
+        {/* LEFT PANE: Intent, Checklist, Reasoning Log, Prompt Box */}
+        <aside
+          className={`${
+            mobilePanel === 'agent' ? 'flex' : 'hidden lg:flex'
+          } min-h-0 flex-col border-r border-white/[0.08] bg-[#17181A]`}
+        >
+          {/* Scrollable Plan & Thought Stream */}
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
+            {/* Understood Goal + Checklist Card */}
+            {understoodGoal || checklist.length > 0 ? (
+              <div className="rounded-xl border border-[#A8C7FA]/25 bg-[#1E1F20] p-3">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[#A8C7FA]">
+                    Anlaşılan Hedef
+                  </span>
+                  <span className="text-[11px] text-[#9AA0A6]">
+                    {checklist.filter((c) => c.status === 'done').length}/{checklist.length}
+                  </span>
                 </div>
+                <p className="text-xs leading-relaxed text-white">{understoodGoal}</p>
 
-                {/* Step 1 */}
-                <div className="mt-6 space-y-4">
-                  <div className="rounded-2xl bg-[#131314] border border-white/[0.06] p-4">
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <span className="inline-flex items-center gap-2 text-[13px] font-medium text-[#E3E3E3] min-w-0">
-                        <Terminal className="w-4 h-4 text-[#A8C7FA] shrink-0" />
-                        <span className="truncate">1. Gerekli paketleri kur</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleCopyInstall}
-                        className="inline-flex items-center gap-1 rounded-full bg-[#1E1F20] hover:bg-[#282A2C] px-2.5 py-1 text-[11.5px] font-medium text-[#C4C7C5] transition-colors cursor-pointer shrink-0"
-                      >
-                        {copiedInstall ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-[#81C995]" />
-                            <span>Kopyalandı</span>
-                          </>
+                {checklist.length > 0 && (
+                  <ul className="mt-2.5 space-y-1.5 border-t border-white/[0.06] pt-2.5">
+                    {checklist.map((item) => (
+                      <li key={item.id} className="flex items-start gap-2 text-xs">
+                        {item.status === 'done' ? (
+                          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        ) : item.status === 'in_progress' ? (
+                          <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[#A8C7FA]" />
                         ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>Kopyala</span>
-                          </>
+                          <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#686C70]" />
                         )}
-                      </button>
-                    </div>
-                    <code className="block overflow-x-auto rounded-xl bg-[#1E1F20] px-3 py-2.5 text-[12.5px] text-[#A8C7FA] font-mono select-all">
-                      {INSTALL_CMD}
-                    </code>
-                  </div>
-
-                  {/* Step 2 */}
-                  <div className="rounded-2xl bg-[#131314] border border-white/[0.06] p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-[13px] font-medium text-[#E3E3E3]">
-                        2. Yerel ajanı indir ve çalıştır
-                      </p>
-                      <code className="mt-1.5 inline-block max-w-full rounded-lg bg-[#1E1F20] px-2.5 py-1.5 text-[11.5px] sm:text-[12px] text-[#C4C7C5] font-mono break-all select-all">
-                        py Downloads\rj_helyume_desktop_agent.py
-                      </code>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleDownloadAgent}
-                      className="inline-flex items-center justify-center gap-2 rounded-full bg-[#282A2C] hover:bg-[#333639] px-4 py-2 text-[13px] font-medium text-[#E3E3E3] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
-                    >
-                      <Download className="w-4 h-4 text-[#A8C7FA]" />
-                      <span>Ajanı İndir (v{DESKTOP_AGENT_VERSION})</span>
-                    </button>
-                  </div>
-
-                  {/* Step 3 */}
-                  <div className="rounded-2xl bg-[#131314] border border-white/[0.06] p-4 space-y-3">
-                    <p className="text-[13px] font-medium text-[#E3E3E3]">
-                      3. Yerel ajanla eşleştir ve bağlan
-                    </p>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <label className="block">
-                        <span className="mb-1 block text-[11.5px] text-[#8E918F]">
-                          Yerel WebSocket Adresi
-                        </span>
-                        <input
-                          type="text"
-                          value={wsUrl}
-                          onChange={(e) => setWsUrl(e.target.value)}
-                          placeholder="ws://127.0.0.1:8765"
-                          className="w-full rounded-xl bg-[#1E1F20] border border-white/[0.1] px-3 py-2 text-[13px] text-[#E3E3E3] placeholder:text-[#8E918F] focus:outline-none focus:border-[#A8C7FA]"
-                        />
-                      </label>
-                      <label className="block">
-                        <span className="mb-1 block text-[11.5px] text-[#8E918F]">
-                          Eşleştirme Kodu
-                        </span>
-                        <input
-                          type="text"
-                          value={pairingToken}
-                          onChange={(e) => setPairingToken(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') handleConnectAgent();
-                          }}
-                          placeholder="Terminaldeki 12 haneli kod"
-                          className="w-full rounded-xl bg-[#1E1F20] border border-white/[0.1] px-3 py-2 text-[13px] text-[#E3E3E3] placeholder:text-[#8E918F] focus:outline-none focus:border-[#A8C7FA]"
-                        />
-                      </label>
-                    </div>
-
-                    {(() => {
-                      let inIframe = false;
-                      try {
-                        inIframe = window.self !== window.top;
-                      } catch {
-                        inIframe = true;
-                      }
-                      if (!inIframe) return null;
-                      return (
-                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 rounded-xl bg-[#A8C7FA]/10 border border-[#A8C7FA]/30 px-3.5 py-2.5 text-[12.5px] text-[#E3E3E3]">
-                          <span className="leading-snug text-[#C4C7C5]">
-                            Şu an önizleme penceresi içindesin; tarayıcı bu çerçeveden yerel PC bağlantısını engelleyebilir. Bağlanmak için yeni sekmede aç:
-                          </span>
-                          <a
-                            href={typeof window !== 'undefined' ? window.location.href : '#'}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[#A8C7FA] hover:bg-[#C2D7FC] px-3.5 py-1.5 text-[12px] font-medium text-[#062E6F] whitespace-nowrap shrink-0"
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                            <span>Yeni Sekmede Aç</span>
-                          </a>
-                        </div>
-                      );
-                    })()}
-
-                    {connectionError && (
-                      <div className="flex items-start gap-2 rounded-xl bg-[#3A2223]/70 border border-[#F28B82]/30 px-3 py-2.5 text-[12.5px] text-[#F28B82]">
-                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                        <span>{connectionError}</span>
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                      <button
-                        type="button"
-                        onClick={handleConnectAgent}
-                        disabled={mode === 'connecting'}
-                        className="inline-flex items-center justify-center gap-2 rounded-full bg-[#A8C7FA] hover:bg-[#C2D7FC] disabled:opacity-60 px-5 py-2.5 text-[13.5px] font-medium text-[#062E6F] transition-colors cursor-pointer"
-                      >
-                        <ShieldCheck className="w-4 h-4" />
-                        <span>{mode === 'connecting' ? 'Bağlanılıyor...' : "Ana PC'ye Bağlan"}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={handleStartScreenShareOnly}
-                        className="inline-flex items-center justify-center gap-2 rounded-full bg-[#282A2C] hover:bg-[#333639] px-4 py-2.5 text-[13px] font-medium text-[#E3E3E3] transition-colors cursor-pointer"
-                      >
-                        <MonitorUp className="w-4 h-4 text-[#A8C7FA]" />
-                        <span>Sadece Ekranımı İzle</span>
-                      </button>
-                    </div>
-                    <p className="text-[11.5px] text-[#8E918F]">
-                      “Sadece Ekranımı İzle” yalnızca görüntüyü gösterir; fare ve klavye kontrolü
-                      için yerel ajan gereklidir. Fareyi ekranın sol-üst köşesine götürerek acil
-                      durdurma yapabilirsin.
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        ) : (
-          /* Connected Live Main-PC Viewport */
-          <>
-            <div className="relative flex-1 min-w-0 flex items-center justify-center bg-[#0C0C0D] p-2 sm:p-4 overflow-hidden">
-              {agentConnected ? (
-                screenshotBase64 ? (
-                  <div className="relative max-h-full max-w-full flex items-center justify-center overflow-hidden rounded-2xl border border-white/[0.1] bg-black shadow-2xl">
-                    <img
-                      src={`data:image/jpeg;base64,${screenshotBase64}`}
-                      alt="Ana PC canlı ekran görüntüsü"
-                      className="block max-h-[calc(100vh-210px)] max-w-full object-contain select-none"
-                      draggable={false}
-                    />
-                    {lastPointer && mode === 'running' && (
-                      <div
-                        className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-200"
-                        style={{
-                          left: `${lastPointer.x / 10}%`,
-                          top: `${lastPointer.y / 10}%`,
-                        }}
-                      >
-                        <span className="flex h-8 w-8 items-center justify-center rounded-full border-2 border-[#A8C7FA] bg-[#A8C7FA]/20 shadow-[0_0_20px_rgba(168,199,250,0.65)]">
-                          <MousePointerClick className="w-4 h-4 text-[#E3E3E3]" />
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center gap-3 text-center px-6">
-                    <Monitor className="w-10 h-10 text-[#8E918F]" />
-                    <p className="text-sm text-[#C4C7C5]">Ana PC ekran görüntüsü bekleniyor...</p>
-                    <button
-                      type="button"
-                      onClick={handleManualRefreshCapture}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-[#1E1F20] hover:bg-[#282A2C] px-4 py-2 text-[13px] font-medium text-[#E3E3E3] cursor-pointer"
-                    >
-                      <RefreshCw className="w-4 h-4 text-[#A8C7FA]" />
-                      <span>Ekran Görüntüsü Al</span>
-                    </button>
-                  </div>
-                )
-              ) : (
-                <div className="relative max-h-full max-w-full flex items-center justify-center overflow-hidden rounded-2xl border border-white/[0.1] bg-black shadow-2xl">
-                  <video
-                    ref={videoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className="block max-h-[calc(100vh-210px)] max-w-full object-contain"
-                  />
-                  <div className="absolute top-3 left-3 rounded-full bg-[#131314]/85 backdrop-blur border border-white/[0.1] px-3 py-1 text-[11.5px] font-medium text-[#C4C7C5]">
-                    Salt okunur ekran izleme — fare/klavye kontrolü için yerel ajan gerekli
-                  </div>
-                </div>
-              )}
-
-              {/* Floating Owner Override Banner */}
-              {mode === 'owner_override' && (
-                <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(92%,460px)] rounded-2xl bg-[#1E1F20]/95 backdrop-blur-md border border-[#FDD663]/40 px-4 py-3 shadow-2xl">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#FDD663]/15 text-[#FDD663]">
-                        <Hand className="w-4 h-4" />
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-[13px] font-medium text-[#F1F3F4] truncate">
-                          Fare hareketi algılandı — Kontrol sende
-                        </p>
-                        <p className="text-[11.5px] text-[#C4C7C5]">
-                          {ownerOverrideRemaining.toFixed(1)} sn hareketsiz kalınca devam edecek
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
-                    <div
-                      className="h-full origin-left bg-[#FDD663] transition-transform duration-150"
-                      style={{ transform: `scaleX(${progressRatio})` }}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Right-side Compact History Panel (Desktop) */}
-            <aside
-              className={`${
-                showMobileHistory
-                  ? 'absolute inset-y-0 right-0 z-30 flex w-[280px] shadow-2xl'
-                  : 'hidden lg:flex lg:w-[280px]'
-              } shrink-0 flex-col border-l border-white/[0.08] bg-[#1E1F20]`}
-            >
-              <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3">
-                <div className="flex items-center gap-2">
-                  <History className="w-4 h-4 text-[#A8C7FA]" />
-                  <h2 className="text-[13px] font-medium text-[#F1F3F4]">İşlem Geçmişi</h2>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowMobileHistory(false)}
-                  className="lg:hidden rounded-full p-1 text-[#C4C7C5] hover:bg-[#282A2C] cursor-pointer"
-                  aria-label="Kapat"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2">
-                {logs.length === 0 ? (
-                  <p className="px-1 py-2 text-[12px] text-[#8E918F]">
-                    Henüz bir işlem yapılmadı. Aşağıdan komut yazıp başlatabilirsin.
-                  </p>
-                ) : (
-                  logs.map((entry) => (
-                    <div
-                      key={entry.id}
-                      className="rounded-xl bg-[#131314] border border-white/[0.05] px-3 py-2 text-[12px]"
-                    >
-                      <div className="flex items-center justify-between gap-2 mb-0.5">
                         <span
                           className={
-                            entry.kind === 'owner'
-                              ? 'text-[#FDD663] font-medium'
-                              : entry.kind === 'error'
-                                ? 'text-[#F28B82] font-medium'
-                                : entry.kind === 'done'
-                                  ? 'text-[#81C995] font-medium'
-                                  : entry.kind === 'action'
-                                    ? 'text-[#A8C7FA] font-medium'
-                                    : 'text-[#8E918F] font-medium'
+                            item.status === 'done'
+                              ? 'text-[#9AA0A6] line-through'
+                              : item.status === 'in_progress'
+                                ? 'font-medium text-white'
+                                : 'text-[#C4C7C5]'
                           }
                         >
-                          {entry.kind === 'owner'
-                            ? 'Sahip Müdahalesi'
-                            : entry.kind === 'error'
-                              ? 'Hata'
-                              : entry.kind === 'done'
-                                ? 'Tamamlandı'
-                                : entry.kind === 'action'
-                                  ? 'Eylem'
-                                  : 'Bilgi'}
+                          {item.label}
                         </span>
-                        <span className="text-[10.5px] text-[#8E918F] tabular-nums">{entry.time}</span>
-                      </div>
-                      <p className="text-[#C4C7C5] leading-snug">{entry.text}</p>
-                      {entry.meta && (
-                        <p className="mt-1 text-[10.5px] text-[#8E918F] tabular-nums">{entry.meta}</p>
-                      )}
-                    </div>
-                  ))
+                      </li>
+                    ))}
+                  </ul>
                 )}
               </div>
-
-              {agentConnected && !isRunningLike && (
-                <div className="border-t border-white/[0.08] p-3 space-y-1.5">
-                  <p className="px-1 text-[11px] font-medium text-[#8E918F]">Hızlı Komutlar</p>
-                  {QUICK_COMMANDS.map((cmd) => (
+            ) : (
+              <div className="rounded-xl border border-white/[0.08] bg-[#1E1F20] p-3.5">
+                <p className="text-xs font-medium text-white">
+                  Tek satır yaz, adımları kendi planlayıp bitirsin
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-[#9AA0A6]">
+                  Herhangi bir dosya veya komut kurmadan Tarayıcı, Türkçe Q Notlar, Kod Stüdyosu ve
+                  Hesaplayıcı üzerinde uçtan uca işlem yapar; iş bitmeden yarım bırakmaz.
+                </p>
+                <div className="mt-3 space-y-1.5">
+                  {STARTER_PROMPTS.map((sample) => (
                     <button
-                      key={cmd}
+                      key={sample}
                       type="button"
-                      onClick={() => {
-                        setShowMobileHistory(false);
-                        void handleRunCommand(cmd);
-                      }}
-                      className="w-full text-left rounded-xl bg-[#131314] hover:bg-[#282A2C] border border-white/[0.05] px-2.5 py-2 text-[11.5px] text-[#C4C7C5] hover:text-[#F1F3F4] transition-colors cursor-pointer"
+                      onClick={() => void startWorkspaceOperator(sample)}
+                      className="block w-full rounded-lg border border-white/[0.08] bg-[#131314] px-2.5 py-2 text-left text-xs text-[#C4C7C5] transition-colors hover:border-[#A8C7FA]/40 hover:text-white"
                     >
-                      {cmd}
+                      {sample}
                     </button>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {/* Timeline of Thoughts & Actions */}
+            {timeline.length > 0 && (
+              <div className="space-y-2">
+                <div className="px-0.5 text-[11px] font-medium uppercase tracking-wider text-[#9AA0A6]">
+                  İşlem Akışı
+                </div>
+                {timeline.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className={`rounded-xl border px-3 py-2 text-xs ${
+                      entry.kind === 'error'
+                        ? 'border-red-500/30 bg-red-500/10 text-red-200'
+                        : entry.kind === 'done'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
+                          : entry.kind === 'owner'
+                            ? 'border-amber-500/30 bg-amber-500/10 text-amber-100'
+                            : entry.kind === 'thought'
+                              ? 'border-white/[0.06] bg-[#1B1C1E] text-[#C4C7C5]'
+                              : 'border-white/[0.1] bg-[#1E1F20] text-white'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium">{entry.title}</span>
+                      <span className="shrink-0 text-[10px] text-[#9AA0A6]">{entry.time}</span>
+                    </div>
+                    {entry.detail && (
+                      <p className="mt-1 leading-relaxed opacity-90">{entry.detail}</p>
+                    )}
+                    {entry.meta && (
+                      <div className="mt-1 text-[10px] text-[#9AA0A6]">{entry.meta}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {errorMessage && (
+              <div className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                <span>{errorMessage}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Prompt Composer & Action Controls */}
+          <div className="border-t border-white/[0.08] bg-[#17181A] p-3">
+            <textarea
+              value={promptInput}
+              onChange={(e) => setPromptInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  if (operatorMode === 'workspace') {
+                    void startWorkspaceOperator();
+                  } else if (screenActive) {
+                    void analyzeCurrentScreenFrame();
+                  }
+                }
+              }}
+              rows={3}
+              placeholder={
+                operatorMode === 'workspace'
+                  ? 'Kısa bir komut yaz (örn. "dolar kuru araştır ve not al")...'
+                  : 'Paylaştığın ekranda ne yapmak istediğini yaz...'
+              }
+              className="w-full resize-none rounded-xl border border-white/[0.12] bg-[#1E1F20] px-3 py-2.5 text-sm text-white placeholder-[#8E918F] focus:border-[#A8C7FA] focus:outline-none"
+            />
+
+            <div className="mt-2 flex items-center justify-between gap-2">
+              {operatorMode === 'workspace' ? (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    {isRunning && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pausedRef.current = !pausedRef.current;
+                            setStatus(pausedRef.current ? 'paused' : 'running');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/[0.12] bg-[#1E1F20] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-white/[0.08]"
+                        >
+                          <Pause className="h-3.5 w-3.5" />
+                          <span>Duraklat</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={stopOperator}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/20"
+                        >
+                          <Square className="h-3.5 w-3.5" />
+                          <span>Durdur</span>
+                        </button>
+                      </>
+                    )}
+                    {status === 'paused' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          pausedRef.current = false;
+                          setStatus('running');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-200"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        <span>Devam Et</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={isRunning || promptInput.trim().length < 2}
+                    onClick={() => void startWorkspaceOperator()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#A8C7FA] px-3.5 py-2 text-xs font-semibold text-[#131314] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {isRunning ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Çalışıyor</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3.5 w-3.5" />
+                        <span>Başlat</span>
+                      </>
+                    )}
+                  </button>
+                </>
+              ) : (
+                <div className="flex w-full items-center justify-end gap-2">
+                  {!screenActive ? (
+                    <button
+                      type="button"
+                      onClick={() => void startScreenShare()}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#A8C7FA] px-3.5 py-2 text-xs font-semibold text-[#131314] hover:opacity-90"
+                    >
+                      <MonitorUp className="h-3.5 w-3.5" />
+                      <span>Ekranımı Paylaş</span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void toggleScreenAutoFollow()}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                          screenAutoFollow
+                            ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                            : 'border-white/[0.12] bg-[#1E1F20] text-white hover:bg-white/[0.08]'
+                        }`}
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${screenAutoFollow ? 'animate-spin' : ''}`} />
+                        <span>{screenAutoFollow ? 'Oto-Takibi Durdur' : 'Oto-Takip'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={screenAnalyzing}
+                        onClick={() => void analyzeCurrentScreenFrame()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#A8C7FA] px-3.5 py-1.5 text-xs font-semibold text-[#131314] disabled:opacity-50"
+                      >
+                        {screenAnalyzing ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Target className="h-3.5 w-3.5" />
+                        )}
+                        <span>Ekranı Analiz Et</span>
+                      </button>
+                    </>
+                  )}
+                </div>
               )}
-            </aside>
-          </>
-        )}
-      </div>
+            </div>
+          </div>
+        </aside>
 
-      {/* Bottom Gemini Pill Command Bar */}
-      <div className="shrink-0 border-t border-white/[0.08] bg-[#131314] px-3 sm:px-5 py-3">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleRunCommand();
-          }}
-          className="mx-auto flex w-full max-w-[820px] items-center gap-2 rounded-full bg-[#1E1F20] border border-white/[0.08] pl-4 pr-2 py-1.5"
+        {/* RIGHT PANE: Interactive Workspace OR Live Screen-Share Copilot */}
+        <section
+          className={`${
+            mobilePanel === 'stage' ? 'flex' : 'hidden lg:flex'
+          } relative min-h-0 flex-col bg-[#131314] p-3 sm:p-4`}
         >
-          <input
-            type="text"
-            value={commandInput}
-            onChange={(e) => setCommandInput(e.target.value)}
-            disabled={!agentConnected}
-            placeholder={
-              agentConnected
-                ? "Ana PC'de ne yapmamı istersin?"
-                : screenShareActive
-                  ? 'Kontrol için yerel ajan bağlantısı gerekli'
-                  : 'Önce yerel ajanla ana PC bağlantısını kur'
-            }
-            className="min-w-0 flex-1 bg-transparent py-1.5 text-[14px] text-[#E3E3E3] placeholder:text-[#8E918F] focus:outline-none disabled:opacity-60"
-          />
+          {operatorMode === 'workspace' ? (
+            <div
+              onMouseMove={handleWorkspaceMouseMove}
+              className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#1B1C1E] shadow-2xl"
+            >
+              {/* Owner Mouse Override Floating Banner */}
+              {ownerOverrideRemaining > 0 && (
+                <div className="absolute inset-x-3 top-14 z-30 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-[#231E12]/95 px-3.5 py-2 text-xs text-amber-100 shadow-lg backdrop-blur">
+                  <div className="flex items-center gap-2">
+                    <Hand className="h-4 w-4 text-amber-300" />
+                    <span>
+                      Fare hareketin algılandı — kontrol sende ({ownerOverrideRemaining.toFixed(1)}{' '}
+                      sn)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleReleaseToAiNow}
+                    className="rounded-md bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-[#131314] hover:bg-amber-300"
+                  >
+                    Kontrolü AI&apos;a Bırak
+                  </button>
+                </div>
+              )}
 
-          {isRunningLike ? (
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={handleTogglePause}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#282A2C] hover:bg-[#333639] px-3.5 py-2 text-[12.5px] font-medium text-[#E3E3E3] transition-colors cursor-pointer"
-              >
-                {mode === 'paused' ? (
-                  <>
-                    <Play className="w-3.5 h-3.5 text-[#81C995]" />
-                    <span className="hidden sm:inline">Devam</span>
-                  </>
-                ) : (
-                  <>
-                    <Pause className="w-3.5 h-3.5 text-[#FDD663]" />
-                    <span className="hidden sm:inline">Duraklat</span>
-                  </>
+              {/* Animated SVG AI Pointer */}
+              {cursorPos.active && ownerOverrideRemaining === 0 && (
+                <div
+                  className="pointer-events-none absolute z-40 -translate-x-1 -translate-y-1 transition-all duration-500 ease-out"
+                  style={{ left: `${cursorPos.x}%`, top: `${cursorPos.y}%` }}
+                >
+                  <div className="relative flex items-start gap-1.5">
+                    <svg
+                      width="22"
+                      height="22"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      className="drop-shadow-[0_2px_8px_rgba(168,199,250,0.65)]"
+                    >
+                      <path
+                        d="M4 3L20 11L13 13.5L10.5 20.5L4 3Z"
+                        fill="#A8C7FA"
+                        stroke="#131314"
+                        strokeWidth="1.7"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    {cursorPos.label && (
+                      <span className="mt-2 whitespace-nowrap rounded-md border border-[#A8C7FA]/40 bg-[#131314]/95 px-2 py-0.5 text-[11px] font-medium text-[#A8C7FA] shadow">
+                        {cursorPos.label}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Workspace App Dock */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#1E1F20] px-3 py-2">
+                <div className="flex flex-wrap items-center gap-1">
+                  {WORKSPACE_APPS.map((app) => {
+                    const Icon = app.icon;
+                    const active = activeApp === app.id;
+                    return (
+                      <button
+                        key={app.id}
+                        type="button"
+                        onClick={() => setActiveApp(app.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                          active
+                            ? 'bg-[#2B2D30] text-[#A8C7FA] ring-1 ring-[#A8C7FA]/30'
+                            : 'text-[#C4C7C5] hover:bg-white/[0.06] hover:text-white'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span>{app.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <span className="text-[11px] text-[#8E918F]">
+                  {isRunning ? 'Otonom Mod Aktif' : 'Hazır'}
+                </span>
+              </div>
+
+              {/* App Viewport */}
+              <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                {activeApp === 'browser' && (
+                  <div className="mx-auto flex max-w-3xl flex-col gap-4">
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void executeWebSearch(browserQuery);
+                      }}
+                      className="flex gap-2"
+                    >
+                      <div className="relative flex-1">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E918F]" />
+                        <input
+                          type="text"
+                          value={browserQuery}
+                          onChange={(e) => setBrowserQuery(e.target.value)}
+                          placeholder="Google ile canlı web araması yap..."
+                          className="w-full rounded-xl border border-white/[0.12] bg-[#131314] py-2.5 pl-9 pr-3 text-sm text-white placeholder-[#8E918F] focus:border-[#A8C7FA] focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={browserSearching || browserQuery.trim().length < 2}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#A8C7FA] px-4 py-2 text-xs font-semibold text-[#131314] disabled:opacity-50"
+                      >
+                        {browserSearching ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <span>Ara</span>
+                        )}
+                      </button>
+                    </form>
+
+                    {browserAnswer ? (
+                      <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#131314] p-4">
+                        <div className="whitespace-pre-wrap text-sm leading-relaxed text-[#E3E3E3]">
+                          {browserAnswer}
+                        </div>
+                        {browserCitations.length > 0 && (
+                          <div className="border-t border-white/[0.08] pt-3">
+                            <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#9AA0A6]">
+                              Doğrulanmış Kaynaklar
+                            </div>
+                            <div className="grid gap-2 sm:grid-cols-2">
+                              {browserCitations.map((c) => (
+                                <a
+                                  key={c.url}
+                                  href={c.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#1E1F20] px-3 py-2 text-xs text-[#A8C7FA] transition-colors hover:border-[#A8C7FA]/40"
+                                >
+                                  <span className="truncate">{c.title}</span>
+                                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                                </a>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-dashed border-white/[0.12] bg-[#131314]/60 p-8 text-center text-xs text-[#9AA0A6]">
+                        Gemini Google Arama entegrasyonu hazır. AI veya siz bir arama
+                        başlattığınızda canlı sonuçlar ve kaynak bağlantıları burada görünür.
+                      </div>
+                    )}
+                  </div>
                 )}
-              </button>
-              <button
-                type="button"
-                onClick={handleStop}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#3A2223] hover:bg-[#4A2B2D] px-3.5 py-2 text-[12.5px] font-medium text-[#F28B82] transition-colors cursor-pointer"
-              >
-                <Square className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Durdur</span>
-              </button>
+
+                {activeApp === 'notes' && (
+                  <div className="mx-auto flex h-full max-w-3xl flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <input
+                        type="text"
+                        value={noteTitle}
+                        onChange={(e) => setNoteTitle(e.target.value)}
+                        aria-label="Not başlığı"
+                        className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#131314] px-3 py-2 text-sm font-semibold text-white focus:border-[#A8C7FA] focus:outline-none"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleCopyNote}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[#282A2C] px-2.5 py-2 text-xs text-white hover:bg-white/[0.12]"
+                        >
+                          {copiedNote ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          <span>{copiedNote ? 'Kopyalandı' : 'Kopyala'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadNote}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[#282A2C] px-2.5 py-2 text-xs text-white hover:bg-white/[0.12]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>.txt İndir</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <textarea
+                      value={noteContent}
+                      onChange={(e) => setNoteContent(e.target.value)}
+                      placeholder="Türkçe Q tam destekli not alanı (ç, ğ, ı, İ, ö, ş, ü, q, Q)..."
+                      className="min-h-[280px] flex-1 resize-none rounded-xl border border-white/[0.1] bg-[#131314] p-4 text-sm leading-relaxed text-[#E3E3E3] placeholder-[#8E918F] focus:border-[#A8C7FA] focus:outline-none"
+                    />
+                    <div className="flex justify-between text-[11px] text-[#8E918F]">
+                      <span>Türkçe Q UTF-8 Metin Editörü</span>
+                      <span>{noteContent.length} karakter</span>
+                    </div>
+                  </div>
+                )}
+
+                {activeApp === 'code' && (
+                  <div className="mx-auto flex max-w-4xl flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[#131314] p-0.5">
+                        {(['javascript', 'html', 'python'] as const).map((lang) => (
+                          <button
+                            key={lang}
+                            type="button"
+                            onClick={() => setCodeLanguage(lang)}
+                            className={`rounded-md px-2.5 py-1 text-xs font-medium uppercase ${
+                              codeLanguage === lang
+                                ? 'bg-[#A8C7FA] text-[#131314]'
+                                : 'text-[#9AA0A6] hover:text-white'
+                            }`}
+                          >
+                            {lang}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRunCodeManual()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#A8C7FA] px-3.5 py-1.5 text-xs font-semibold text-[#131314] hover:opacity-90"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        <span>{codeLanguage === 'html' ? 'Önizle' : 'Çalıştır'}</span>
+                      </button>
+                    </div>
+
+                    <textarea
+                      value={codeContent}
+                      onChange={(e) => setCodeContent(e.target.value)}
+                      spellCheck={false}
+                      rows={11}
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#131314] p-3.5 font-mono text-xs leading-relaxed text-[#E3E3E3] focus:border-[#A8C7FA] focus:outline-none"
+                    />
+
+                    {codeLanguage === 'html' ? (
+                      <div className="overflow-hidden rounded-xl border border-white/[0.1] bg-white">
+                        <div className="border-b border-black/10 bg-[#1E1F20] px-3 py-1.5 text-[11px] font-medium text-[#9AA0A6]">
+                          Canlı HTML Önizleme (Korumalı Alan)
+                        </div>
+                        <iframe
+                          title="HTML Canlı Önizleme"
+                          sandbox="allow-scripts"
+                          srcDoc={codeContent}
+                          className="h-56 w-full bg-white"
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        className={`rounded-xl border p-3.5 font-mono text-xs whitespace-pre-wrap ${
+                          codeOutputError
+                            ? 'border-red-500/30 bg-red-500/10 text-red-200'
+                            : 'border-white/[0.08] bg-[#131314] text-emerald-300'
+                        }`}
+                      >
+                        {codeOutput || 'Çıktıyı görmek için "Çalıştır" butonuna basın.'}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeApp === 'calc' && (
+                  <div className="mx-auto grid max-w-2xl gap-4 md:grid-cols-[1fr_240px]">
+                    <div className="rounded-xl border border-white/[0.1] bg-[#131314] p-4">
+                      <div className="mb-3 rounded-lg border border-white/[0.08] bg-[#1E1F20] p-3 text-right">
+                        <div className="min-h-4 text-xs text-[#9AA0A6]">
+                          {calcExpression || '0'}
+                        </div>
+                        <div className="mt-1 truncate text-2xl font-semibold text-white">
+                          {calcResult}
+                        </div>
+                      </div>
+                      {calcError && (
+                        <p className="mb-2 text-xs text-red-300">{calcError}</p>
+                      )}
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={calcExpression}
+                          onChange={(e) => setCalcExpression(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleEvaluateCalc();
+                            }
+                          }}
+                          placeholder="İfade yaz (ör. (1200 * 1.18) / 4)"
+                          className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#1E1F20] px-3 py-2 text-xs text-white focus:border-[#A8C7FA] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleEvaluateCalc()}
+                          className="rounded-lg bg-[#A8C7FA] px-3 py-2 text-xs font-semibold text-[#131314]"
+                        >
+                          =
+                        </button>
+                      </div>
+                      <div className="mt-3 grid grid-cols-4 gap-1.5">
+                        {CALC_KEYS.map((key) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setCalcExpression((prev) => prev + key)}
+                            className="rounded-lg border border-white/[0.08] bg-[#1E1F20] py-2 text-xs font-medium text-white hover:bg-white/[0.08]"
+                          >
+                            {key}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCalcExpression('');
+                            setCalcResult('0');
+                            setCalcError(null);
+                          }}
+                          className="col-span-2 rounded-lg border border-white/[0.08] bg-[#282A2C] py-2 text-xs font-medium text-amber-200 hover:bg-white/[0.1]"
+                        >
+                          Temizle
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleEvaluateCalc()}
+                          className="col-span-2 rounded-lg bg-[#A8C7FA] py-2 text-xs font-semibold text-[#131314] hover:opacity-90"
+                        >
+                          Hesapla
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-white/[0.08] bg-[#131314] p-3">
+                      <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#9AA0A6]">
+                        Hesap Geçmişi
+                      </div>
+                      {calcTape.length === 0 ? (
+                        <p className="text-xs text-[#8E918F]">Henüz hesaplama yok.</p>
+                      ) : (
+                        <ul className="space-y-1.5">
+                          {calcTape.map((item, idx) => (
+                            <li
+                              key={`${item.expr}-${idx}`}
+                              className="rounded-lg border border-white/[0.06] bg-[#1E1F20] px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="truncate text-[#9AA0A6]">{item.expr}</div>
+                              <div className="font-semibold text-white">= {item.res}</div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           ) : (
-            <button
-              type="submit"
-              disabled={!agentConnected || commandInput.trim().length < 2}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[#A8C7FA] hover:bg-[#C2D7FC] disabled:bg-[#282A2C] disabled:text-[#8E918F] px-4 py-2 text-[13px] font-medium text-[#062E6F] transition-colors cursor-pointer disabled:cursor-not-allowed shrink-0"
-            >
-              <Play className="w-3.5 h-3.5" />
-              <span>Başlat</span>
-            </button>
+            /* MODE 2: LIVE SCREEN-SHARE COPILOT */
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#1B1C1E]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#1E1F20] px-3.5 py-2.5">
+                <div className="flex items-center gap-2 text-xs text-[#C4C7C5]">
+                  <MonitorUp className="h-4 w-4 text-[#A8C7FA]" />
+                  <span>
+                    Tarayıcı güvenliği harici pencerelere otomatik tıklamayı engellediği için Gemini
+                    canlı ekranınızı analiz eder ve hedef noktayı işaretler.
+                  </span>
+                </div>
+                {screenActive && (
+                  <button
+                    type="button"
+                    onClick={stopScreenShare}
+                    className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/20"
+                  >
+                    Paylaşımı Durdur
+                  </button>
+                )}
+              </div>
+
+              {screenError && (
+                <div className="m-3 flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>{screenError}</span>
+                </div>
+              )}
+
+              <div className="relative flex min-h-0 flex-1 items-center justify-center bg-[#0F1012] p-3">
+                {!screenActive ? (
+                  <div className="max-w-md rounded-2xl border border-white/[0.1] bg-[#1E1F20] p-6 text-center">
+                    <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-[#A8C7FA]/15 text-[#A8C7FA]">
+                      <MonitorUp className="h-6 w-6" />
+                    </div>
+                    <h2 className="text-sm font-semibold text-white">
+                      Kurulumsuz Canlı Ekran Rehberi
+                    </h2>
+                    <p className="mt-1.5 text-xs leading-relaxed text-[#9AA0A6]">
+                      Tek tıkla pencerenizi veya ekranınızı paylaşın; Gemini 4 ne yapmak
+                      istediğinizi görüp nereye tıklamanız gerektiğini canlı işaretlesin.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void startScreenShare()}
+                      className="mt-4 inline-flex items-center gap-2 rounded-xl bg-[#A8C7FA] px-4 py-2.5 text-xs font-semibold text-[#131314] hover:opacity-90"
+                    >
+                      <MonitorUp className="h-4 w-4" />
+                      <span>Ekranımı Paylaş</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="relative max-h-full max-w-full overflow-hidden rounded-xl border border-white/[0.1]">
+                    <video
+                      ref={videoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="max-h-[65vh] w-auto object-contain"
+                    />
+
+                    {/* Target Crosshair Overlay */}
+                    {screenGuidance &&
+                      typeof screenGuidance.targetX === 'number' &&
+                      typeof screenGuidance.targetY === 'number' &&
+                      !screenGuidance.completed && (
+                        <div
+                          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-300"
+                          style={{
+                            left: `${screenGuidance.targetX / 10}%`,
+                            top: `${screenGuidance.targetY / 10}%`,
+                          }}
+                        >
+                          <div className="relative flex items-center justify-center">
+                            <span className="absolute h-10 w-10 animate-ping rounded-full bg-[#A8C7FA]/35" />
+                            <span className="relative flex h-6 w-6 items-center justify-center rounded-full border-2 border-[#A8C7FA] bg-[#131314]/80 text-[#A8C7FA] shadow-lg">
+                              <Target className="h-3.5 w-3.5" />
+                            </span>
+                            {screenGuidance.targetLabel && (
+                              <span className="absolute left-8 whitespace-nowrap rounded-md border border-[#A8C7FA]/40 bg-[#131314]/95 px-2 py-0.5 text-[11px] font-medium text-[#A8C7FA]">
+                                {screenGuidance.targetLabel}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                    {/* Floating Guidance Banner */}
+                    {screenGuidance && (
+                      <div className="absolute inset-x-3 bottom-3 rounded-xl border border-white/[0.14] bg-[#131314]/90 p-3 text-xs backdrop-blur">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#A8C7FA]">
+                            {screenGuidance.completed ? 'Hedef Tamamlandı' : 'Sonraki Adım'}
+                          </span>
+                          <span className="text-[11px] text-[#9AA0A6]">
+                            {screenGuidance.observation}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-sm font-medium text-white">
+                          {screenGuidance.stepInstruction}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
           )}
-        </form>
+        </section>
       </div>
     </div>
   );
