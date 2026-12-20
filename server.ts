@@ -16,10 +16,12 @@ import {
   connectHelyumeLiveSession,
   generateCommunityAiAnswer,
   generateConversationTitle,
+  inspectPassiveGameFrame,
   planNextDesktopActions,
   planPcDeepScanStep,
   runHelyumeLiveTurn,
   runHelyumeResearchStream,
+  summarizeGameplaySession,
   synthesizeDesktopSpeechWav,
 } from './server/gemini.ts';
 import type {
@@ -85,6 +87,7 @@ async function startServer() {
       engineMode?: unknown;
       thinkingPreset?: unknown;
       scanProfile?: unknown;
+      gameAssetsSummary?: unknown;
       openWindows?: unknown;
     };
 
@@ -126,6 +129,11 @@ async function startServer() {
           ? (body.scanProfile as PcScanProfile)
           : null;
 
+      const gameAssetsSummary =
+        typeof body.gameAssetsSummary === 'string'
+          ? body.gameAssetsSummary.trim().slice(0, 4500)
+          : undefined;
+
       const result = await planNextDesktopActions({
         instruction,
         screenshotBase64: screenshotBase64 || aiScreenshotBase64,
@@ -145,6 +153,7 @@ async function startServer() {
         engineMode,
         thinkingPreset,
         scanProfile,
+        gameAssetsSummary,
         openWindows,
       });
 
@@ -155,6 +164,7 @@ async function startServer() {
         observation: result.observation,
         thought: result.thought,
         scratchpad: result.scratchpad,
+        captureSnapshots: result.captureSnapshots,
         checklist: result.checklist,
         completedChecklistCount: result.completedChecklistCount,
         needsVerificationPass: result.needsVerificationPass,
@@ -224,6 +234,82 @@ async function startServer() {
         thinkingPreset,
       });
 
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({ error: formatFriendlyApiError(error) });
+    }
+  });
+
+  app.post('/api/pc-control/game-scan', async (req: Request, res: Response) => {
+    const body = req.body as {
+      screenshotBase64?: unknown;
+      gameName?: unknown;
+      knownAssetNames?: unknown;
+      thinkingPreset?: unknown;
+    };
+    const screenshotBase64 =
+      typeof body?.screenshotBase64 === 'string' ? body.screenshotBase64.trim() : '';
+    if (!screenshotBase64 || screenshotBase64.length < 32) {
+      res
+        .status(400)
+        .json({ error: 'Oyun taraması için ekran görüntüsü (screenshotBase64) gerekli.' });
+      return;
+    }
+
+    try {
+      const knownAssetNames = Array.isArray(body.knownAssetNames)
+        ? body.knownAssetNames.filter((s): s is string => typeof s === 'string').slice(0, 60)
+        : [];
+      const gameName = typeof body.gameName === 'string' ? body.gameName.trim().slice(0, 60) : '';
+      const thinkingPreset = resolveThinkingPreset(body.thinkingPreset);
+      const result = await inspectPassiveGameFrame({
+        screenshotBase64,
+        gameName,
+        knownAssetNames,
+        thinkingPreset,
+      });
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({ error: formatFriendlyApiError(error) });
+    }
+  });
+
+  app.post('/api/pc-control/video-summary', async (req: Request, res: Response) => {
+    const body = req.body as {
+      instruction?: unknown;
+      gameName?: unknown;
+      durationSec?: unknown;
+      stepsTaken?: unknown;
+      capturedAssetNames?: unknown;
+      keyFramesBase64?: unknown;
+    };
+    const instruction = typeof body?.instruction === 'string' ? body.instruction.trim() : '';
+    if (!instruction) {
+      res.status(400).json({ error: 'Özet için görev bilgisi gerekli.' });
+      return;
+    }
+
+    try {
+      const stepsTaken = Array.isArray(body.stepsTaken)
+        ? body.stepsTaken.filter((s): s is string => typeof s === 'string').slice(-30)
+        : [];
+      const capturedAssetNames = Array.isArray(body.capturedAssetNames)
+        ? body.capturedAssetNames.filter((s): s is string => typeof s === 'string').slice(0, 20)
+        : [];
+      const keyFramesBase64 = Array.isArray(body.keyFramesBase64)
+        ? body.keyFramesBase64.filter((s): s is string => typeof s === 'string').slice(0, 6)
+        : [];
+      const gameName = typeof body.gameName === 'string' ? body.gameName.trim().slice(0, 60) : 'Oyun';
+      const durationSec = Number(body.durationSec) || 0;
+
+      const result = await summarizeGameplaySession({
+        instruction,
+        gameName,
+        durationSec,
+        stepsTaken,
+        capturedAssetNames,
+        keyFramesBase64,
+      });
       res.json(result);
     } catch (error) {
       res.status(500).json({ error: formatFriendlyApiError(error) });

@@ -27,6 +27,12 @@
     },
     "api/pc-control/scan.ts": {
       "maxDuration": 60
+    },
+    "api/pc-control/game-scan.ts": {
+      "maxDuration": 60
+    },
+    "api/pc-control/video-summary.ts": {
+      "maxDuration": 60
     }
   },
   "rewrites": [

@@ -32,6 +32,11 @@ import {
   type PcScanDetection,
   type PcScanProfile,
 } from '../src/lib/pcControl.ts';
+import {
+  buildFallbackVideoSummary,
+  sanitizeGameAssetDetections,
+  type GameAssetDetectionInput,
+} from '../src/lib/gameMemory.ts';
 import { normalizeTurkishSpeechText } from '../src/lib/speech.ts';
 
 const FALLBACK_FLASH_MODEL = 'gemini-3-flash-preview';
@@ -926,6 +931,7 @@ export async function planNextDesktopActions(params: {
   engineMode?: PcEngineMode;
   thinkingPreset?: ThinkingPreset;
   scanProfile?: PcScanProfile | null;
+  gameAssetsSummary?: string;
   openWindows?: string[];
 }): Promise<{
   actions: DesktopAction[];
@@ -933,6 +939,7 @@ export async function planNextDesktopActions(params: {
   observation: string;
   thought: string;
   scratchpad: string;
+  captureSnapshots: GameAssetDetectionInput[];
   checklist: DesktopChecklistItem[];
   completedChecklistCount: number;
   needsVerificationPass: boolean;
@@ -1006,6 +1013,31 @@ export async function planNextDesktopActions(params: {
         ? 'MOD (MAX): Maksimum dikkatle piksel merkezini doğrula, hiçbir adımı atlama, tüm detayları kontrol et.'
         : 'MOD (DEFAULT): Hızlı, temiz ve doğrudan hamlelerle ilerle.';
 
+  const gameMemorySection = params.gameAssetsSummary?.trim()
+    ? params.gameAssetsSummary.trim()
+    : '';
+
+  const isGameLikeTask =
+    Boolean(gameMemorySection) ||
+    /\b(hay\s?day|bluestacks|oyun|fırın|mandıra|şeker|değirmen|kurabiye|ekmek|turta|ızgara|yem|üret|topla|hasat|tarla|çiftlik)\b/i.test(
+      cleaned
+    );
+
+  const hayDayProtocol = isGameLikeTask
+    ? [
+        '',
+        '5) OYUN / HAY DAY OTONOM ÜRETİM VE ZİNCİRLEME EKSİK MALZEME KURALI (ÇOK ÖNEMLİ):',
+        '- Oyun makinelerinin SABİT KOORDİNATI KAYITLI DEĞİLDİR! Aradığın makine şu an ekranda görünmüyorsa `drag(x, y, x2, y2)` ile haritayı yumuşakça sürükleyerek (sağa, sola, yukarı, aşağı) makineyi görsel olarak ara.',
+        '- Hedef makineyi ekranda görünce üstüne `click(x, y)` ile tıkla; üretim tepsisi açıldığında ürünün üzerine sürükle (`drag`) veya tıkla.',
+        '- ZİNCİRLEME EKSİK MALZEME ÜRETİMİ: Üretmek istediğin üründe kırmızı/eksik malzeme görünüyorsa (ör. Kurabiye için Esmer Şeker veya Yumurta veya Buğday eksikse):',
+        '  1) `scratchpad` içine hedef yığınını yaz: `[HEDEF] Kurabiye (Fırın) -> [EKSİK] Esmer Şeker (Şeker Değirmeni)`.',
+        '  2) Haritayı `drag` ile kaydırarak eksik malzemenin makinesini (ör. Şeker Değirmeni / Kümes / Mandıra / Tarla) bul ve tıkla.',
+        '  3) O makinede eksik malzemeyi üret (ve eğer onun da malzemesi eksikse aynı şekilde bir alt seviyeye inip onu önce üret!).',
+        '  4) Üretim başladıktan sonra `scratchpad` notunu güncelleyip bir önceki hedef makineye geri dön ve asıl ürünü üret!',
+        '- SESSİZ FOTOĞRAF KAYDI (`captureSnapshots`): Ekranda yeni veya görevle ilgili bir makine/ürün/malzeme (ör. Fırın, Şeker Değirmeni, Kurabiye, Esmer Şeker, Ekmek) net görünüyorsa veya az önce üretim başlattıysan, `captureSnapshots` içine `{ name, kind: "machine"|"item", parentMachine?, recipeNeeds?, note?, x1, y1, x2, y2 }` ekle; sistem koordinat kaydetmeden yalnızca temiz kırpılmış resmini hafızaya atıp kullanıcıya gösterecektir.',
+      ]
+    : [];
+
   const systemInstruction = [
     'Sen RJ-Helyume Control adlı yüksek doğruluklu otonom Windows masaüstü operatörüsün.',
     'Canlı ekranı 0..1000 koordinat ızgarası ve mevcut imleç nişangahıyla görüyorsun.',
@@ -1013,8 +1045,8 @@ export async function planNextDesktopActions(params: {
     '',
     '1) KESİN GÖRSEL HİZALAMA (CETVEL + NİŞANGAH + TARAMA HAFIZASI):',
     '- Görselin üst ve sol kenarlarında 100..900 siyah kutulu 0..1000 cetveli, ince mavi ızgara çizgileri ve fare imlecinin şu anki yerini gösteren camgöbeği artı nişangahı bulunur.',
-    '- Eğer KAYITLI PC TARAMA HAFIZASI bölümünde aradığın uygulamanın veya oyun binasının (ör. Fırın, Mandıra, Chrome) koordinatları varsa, görselle eşleştirip doğrudan o noktaya odaklan.',
-    '- Her butonun, sekmenin veya metin kutusunun TAM MERKEZİNİ cetvelden okuyarak (x, y) seç.',
+    '- Eğer KAYITLI PC TARAMA HAFIZASI bölümünde aradığın uygulamanın yeri varsa görselle eşleştirip odaklan.',
+    '- Her butonun, sekmenin, makinenin veya metin kutusunun TAM MERKEZİNİ cetvelden okuyarak (x, y) seç.',
     '- SON HAMLE SONRASI EKRAN DEĞİŞİMİ %0.2 altındaysa önceki tıklama hedefe oturmamıştır; körü körüne yazı yazma veya aynı pikseli tıklama, yeni hedef merkezi belirle.',
     '- Sağ-alt köşedeki küçük dönen pikselli dünya şeklindeki "Helyume" göstergesi kendi durum göstergendir, asla üzerine tıklama.',
     '',
@@ -1033,6 +1065,7 @@ export async function planNextDesktopActions(params: {
     '',
     '4) EYLEMLER (0..1000 KOORDİNAT):',
     '- click(x,y) | double_click(x,y) | right_click(x,y) | move(x,y) | drag(x,y,x2,y2) | type(text,replace?) | key(key) | hold_key(key,ms) | hotkey(keys) | scroll(x?,y?,dy) | focus_window(text) | wait(ms) | done(reason,evidence).',
+    ...hayDayProtocol,
   ].join('\n');
 
   const responseSchema = {
@@ -1042,6 +1075,27 @@ export async function planNextDesktopActions(params: {
       observation: { type: 'string' },
       thought: { type: 'string' },
       scratchpad: { type: 'string' },
+      captureSnapshots: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            kind: { type: 'string' },
+            parentMachine: { type: 'string' },
+            recipeNeeds: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            note: { type: 'string' },
+            x1: { type: 'number' },
+            y1: { type: 'number' },
+            x2: { type: 'number' },
+            y2: { type: 'number' },
+          },
+          required: ['name', 'kind', 'x1', 'y1', 'x2', 'y2'],
+        },
+      },
       actions: {
         type: 'array',
         items: {
@@ -1138,6 +1192,7 @@ export async function planNextDesktopActions(params: {
                   `Ekran: ${params.screenWidth}x${params.screenHeight} · Yapılan Hamle: ${executedSteps} · Mod: ${presetSettings.label}`,
                   openWindowsText,
                   scanMemorySection,
+                  gameMemorySection,
                   cursorText,
                   diffText,
                   scratchpadText,
@@ -1163,6 +1218,7 @@ export async function planNextDesktopActions(params: {
         observation?: unknown;
         thought?: unknown;
         scratchpad?: unknown;
+        captureSnapshots?: unknown;
         actions?: unknown;
       };
 
@@ -1182,6 +1238,7 @@ export async function planNextDesktopActions(params: {
         typeof parsed.scratchpad === 'string' && parsed.scratchpad.trim()
           ? parsed.scratchpad.trim().slice(0, 600)
           : prevScratchpad;
+      const captureSnapshots = sanitizeGameAssetDetections(parsed.captureSnapshots);
 
       const allowDone = executedSteps > 0;
       let actions = sanitizeDesktopActions(parsed.actions ?? parsed, {
@@ -1218,6 +1275,7 @@ export async function planNextDesktopActions(params: {
         observation,
         thought,
         scratchpad,
+        captureSnapshots,
         checklist: normalized.checklist,
         completedChecklistCount: normalized.completedChecklistCount,
         needsVerificationPass: doneGate.needsVerificationPass,
@@ -1509,6 +1567,275 @@ export async function planPcDeepScanStep(params: {
   }
 
   throw lastError ?? new Error('PC tarama adımı tamamlanamadı.');
+}
+
+/**
+ * Passive game visual scanner: NEVER returns mouse/keyboard actions.
+ * The user opens machines/items manually; this analyzes the clean frame,
+ * extracts machine & material names, recipe dependencies, and tight crop
+ * coordinates solely for silent local thumbnail cropping (coordinates are NOT saved).
+ */
+export async function inspectPassiveGameFrame(params: {
+  screenshotBase64: string;
+  gameName?: string;
+  knownAssetNames?: string[];
+  thinkingPreset?: ThinkingPreset;
+}): Promise<{
+  gameName: string;
+  observation: string;
+  speechText: string;
+  assets: GameAssetDetectionInput[];
+  engine: string;
+  latencyMs: number;
+}> {
+  const startedAt = Date.now();
+  const ai = getPcAiClient();
+  const base64 = params.screenshotBase64.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
+  const preset = resolveThinkingPreset(params.thinkingPreset);
+  const presetSettings = resolvePcPresetSettings(preset);
+  const knownNames = (params.knownAssetNames ?? []).filter(Boolean).slice(0, 50);
+
+  const systemInstruction = [
+    'Sen RJ-Helyume Pasif Oyun Görsel Öğrenme Uzmanısın (özellikle Hay Day ve çiftlik/üretim oyunları).',
+    'ÖNEMLİ: Sen fareyi veya klavyeyi ASLA kontrol etmezsin. Kullanıcı oyunu kendisi açar ve makineleri/ürünleri kendi eliyle gösterir.',
+    'Görevin şu anki temiz ekran karesinde görünür olan oyun MAKİNELERİNİ (kind: "machine", ör. Fırın, Mandıra, Şeker Değirmeni, Yem Değirmeni, Turta Fırını, Izgara, Kümes, İnek Ahırı, Tarla) ve MALZEMELERİ / ÜRÜNLERİ (kind: "item", ör. Ekmek, Kurabiye, Esmer Şeker, Beyaz Şeker, Tereyağı, Krem Şanti, Süt, Yumurta, Buğday, Mısır) tespit etmek ve temiz kırpılmaları için sıkı `[x1, y1, x2, y2]` (0..1000) kutusu döndürmektir.',
+    '- Eğer bir makinenin üretim menüsü/tepsisi AÇIKSA, hem o makineyi hem tepsideki her görünür ürünü/malzemeyi `assets` dizisine ekle.',
+    '- Bir ürünün tarifi görünüyorsa (ör. Kurabiye için 2 Buğday, 1 Esmer Şeker, 2 Yumurta), `parentMachine` (ör. "Fırın") ve `recipeNeeds` (ör. ["Buğday", "Esmer Şeker", "Yumurta"]) alanlarını mutlaka doldur.',
+    '- Yalnızca ekranda gerçekten net görünen öğeleri ekle; uydurma.',
+    '- Koordinatları yalnızca temiz küçük fotoğraf kırpma için kullanacağız (kalıcı konum hafızasına kaydedilmeyecek).',
+    '- `observation`: kısa Türkçe özet; `speechText`: kullanıcının duyacağı çok kısa doğal Türkçe bilgi (örn. "Fırın ve kurabiye resmi hafızaya kaydedildi").',
+    '- Zaten bilinen isimler tekrar etse de yeni/daha net açık görünümde güncel kutu döndürebilirsin.',
+  ].join('\n');
+
+  const responseSchema = {
+    type: 'object',
+    properties: {
+      gameName: { type: 'string' },
+      observation: { type: 'string' },
+      speechText: { type: 'string' },
+      assets: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            kind: { type: 'string' },
+            parentMachine: { type: 'string' },
+            recipeNeeds: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            note: { type: 'string' },
+            x1: { type: 'number' },
+            y1: { type: 'number' },
+            x2: { type: 'number' },
+            y2: { type: 'number' },
+          },
+          required: ['name', 'kind', 'x1', 'y1', 'x2', 'y2'],
+        },
+      },
+    },
+    required: ['gameName', 'observation', 'speechText', 'assets'],
+  };
+
+  const candidates = buildOrderedPcCandidates([
+    {
+      model: presetSettings.primaryModel,
+      thinkingLevel: preset === 'max' ? ('medium' as const) : ('low' as const),
+      timeoutMs: 13000,
+    },
+    {
+      model: FALLBACK_FLASH_MODEL,
+      thinkingLevel: 'low' as const,
+      timeoutMs: 12000,
+    },
+    {
+      model: FALLBACK_LITE_PREVIEW_MODEL,
+      thinkingLevel: 'minimal' as const,
+      timeoutMs: 11000,
+    },
+    {
+      model: FALLBACK_LITE_MODEL,
+      thinkingLevel: 'minimal' as const,
+      timeoutMs: 11000,
+    },
+  ]);
+
+  let lastError: unknown;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    if (i > 0) await new Promise((r) => setTimeout(r, 150));
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create(
+          {
+            model: candidate.model,
+            system_instruction: systemInstruction,
+            generation_config: { thinking_level: candidate.thinkingLevel },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: responseSchema,
+            },
+            store: false,
+            input: [
+              {
+                type: 'image',
+                mime_type: 'image/jpeg',
+                data: base64,
+              },
+              {
+                type: 'text',
+                text: [
+                  params.gameName ? `Oyun: ${params.gameName}` : 'Oyun adını ekrandan belirle (ör. Hay Day).',
+                  knownNames.length > 0
+                    ? `Daha önce kaydedilmiş öğeler: ${knownNames.join(', ')}`
+                    : 'Henüz kayıtlı oyun öğesi yok.',
+                  'Ekranda görünür tüm makineleri ve malzemeleri/ürünleri kırpma kutularıyla JSON olarak döndür.',
+                ].join('\n'),
+              },
+            ],
+          },
+          { maxRetries: 0, timeout: candidate.timeoutMs }
+        ),
+        candidate.timeoutMs + 1000,
+        `${candidate.model} oyun tarama yanıtı gecikti`
+      );
+
+      const rawText = stripMarkdownJsonFences(interaction.output_text ?? '');
+      const parsed = JSON.parse(rawText || '{}') as {
+        gameName?: unknown;
+        observation?: unknown;
+        speechText?: unknown;
+        assets?: unknown;
+      };
+
+      const detectedGame =
+        typeof parsed.gameName === 'string' && parsed.gameName.trim()
+          ? parsed.gameName.trim().slice(0, 60)
+          : params.gameName?.trim() || 'Oyun';
+      const assets = sanitizeGameAssetDetections(parsed.assets);
+      const observation =
+        typeof parsed.observation === 'string' && parsed.observation.trim()
+          ? parsed.observation.trim().slice(0, 220)
+          : assets.length > 0
+            ? `${assets.length} oyun öğesi tespit edildi.`
+            : 'Ekran izleniyor — bir makine veya malzeme açın.';
+      const speechText =
+        typeof parsed.speechText === 'string' && parsed.speechText.trim()
+          ? parsed.speechText.trim().slice(0, 120)
+          : '';
+
+      return {
+        gameName: detectedGame,
+        observation,
+        speechText,
+        assets,
+        engine: candidate.model,
+        latencyMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      lastError = err;
+      markModelCooldown(candidate.model, err);
+      if (i === candidates.length - 1) throw err;
+    }
+  }
+
+  throw lastError ?? new Error('Oyun tarama adımı başarısız oldu.');
+}
+
+/**
+ * Generates a natural Turkish post-run summary from the recorded gameplay
+ * key frames, action timeline, and captured snapshot names.
+ */
+export async function summarizeGameplaySession(params: {
+  instruction: string;
+  gameName?: string;
+  durationSec: number;
+  stepsTaken: string[];
+  capturedAssetNames: string[];
+  keyFramesBase64: string[];
+}): Promise<{ summary: string; engine: string }> {
+  const ai = getPcAiClient();
+  const gameName = params.gameName?.trim() || 'Oyun';
+  const frames = params.keyFramesBase64
+    .map((f) => f.replace(/^data:image\/[a-z+]+;base64,/i, '').trim())
+    .filter((f) => f.length > 64)
+    .slice(0, 6);
+
+  const fallbackSummary = buildFallbackVideoSummary({
+    instruction: params.instruction,
+    stepsTaken: params.stepsTaken,
+    capturedAssetNames: params.capturedAssetNames,
+    durationSec: params.durationSec,
+  });
+
+  if (frames.length === 0 && params.stepsTaken.length === 0) {
+    return { summary: fallbackSummary, engine: 'local-fallback' };
+  }
+
+  const inputBlocks: Array<
+    | { type: 'image'; mime_type: 'image/jpeg'; data: string }
+    | { type: 'text'; text: string }
+  > = [];
+  for (const frame of frames) {
+    inputBlocks.push({
+      type: 'image',
+      mime_type: 'image/jpeg',
+      data: frame,
+    });
+  }
+  inputBlocks.push({
+    type: 'text',
+    text: [
+      `Oyun: ${gameName}`,
+      `Görev: ${params.instruction}`,
+      `Süre: ${Math.max(1, Math.round(params.durationSec || 0))} saniye`,
+      params.capturedAssetNames.length > 0
+        ? `Fotoğrafı çekilip kaydedilenler: ${params.capturedAssetNames.join(', ')}`
+        : '',
+      params.stepsTaken.length > 0
+        ? `Uygulanan hamleler:\n${params.stepsTaken.slice(-24).map((s, i) => `${i + 1}. ${s}`).join('\n')}`
+        : '',
+      'Bu oyun kaydının karelerini ve yapılan hamleleri incele. Kullanıcıya doğrudan konuşur gibi samimi, kısa ve net Türkçe (2-4 cümle) ile neler yaptığını, hangi makineleri bulduğunu ve eksik malzeme ürettiyse nasıl çözdüğünü özetle.',
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+  });
+
+  const candidates = buildOrderedPcCandidates([
+    { model: FALLBACK_FLASH_MODEL, thinkingLevel: 'low' as const, timeoutMs: 13000 },
+    { model: FALLBACK_LITE_PREVIEW_MODEL, thinkingLevel: 'minimal' as const, timeoutMs: 11000 },
+    { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' as const, timeoutMs: 11000 },
+  ]);
+
+  for (const candidate of candidates) {
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create(
+          {
+            model: candidate.model,
+            system_instruction:
+              'Sen RJ-Helyume oyun asistanısın. Oyun kaydını izleyip kullanıcıya sade, sıcak ve doğru Türkçe ile neler yaptığını anlatırsın. Markdown sembolü kullanma.',
+            generation_config: { thinking_level: candidate.thinkingLevel },
+            store: false,
+            input: inputBlocks,
+          },
+          { maxRetries: 0, timeout: candidate.timeoutMs }
+        ),
+        candidate.timeoutMs + 1000,
+        `${candidate.model} video özeti gecikti`
+      );
+      const summary = (interaction.output_text ?? '').trim().slice(0, 700);
+      if (summary) {
+        return { summary, engine: candidate.model };
+      }
+    } catch (err) {
+      markModelCooldown(candidate.model, err);
+    }
+  }
+
+  return { summary: fallbackSummary, engine: 'local-fallback' };
 }
 
 

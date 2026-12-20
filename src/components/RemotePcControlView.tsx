@@ -43,7 +43,26 @@ import {
   type PcScanDetection,
   type PcScanProfile,
 } from '../lib/pcControl';
+import {
+  GameplayFrameRecorder,
+  clearAllGameAssets,
+  cropNormalizedImageDataUrl,
+  deleteGameAsset,
+  deleteGameRecording,
+  formatGameAssetsForPrompt,
+  loadAllGameAssets,
+  loadAllGameRecordings,
+  mergeGameAssets,
+  putGameAssets,
+  putGameRecording,
+  sanitizeGameAssetDetections,
+  slugifyAssetKey,
+  type GameAssetDetectionInput,
+  type GameMemoryAsset,
+  type GameVideoRecording,
+} from '../lib/gameMemory';
 import { normalizeTurkishSpeechText, speakTurkishInBrowser } from '../lib/speech';
+import { GameMemoryPanel } from './GameMemoryPanel';
 import { PixelGlobeIcon } from './PixelGlobeIcon';
 import { ThinkingPresetSelector } from './ThinkingPresetSelector';
 
@@ -140,6 +159,14 @@ export function RemotePcControlView({
   const [scanBoxes, setScanBoxes] = useState<PcScanDetection[]>([]);
   const [isScanning, setIsScanning] = useState(false);
 
+  const [gameAssets, setGameAssets] = useState<GameMemoryAsset[]>([]);
+  const [gameRecordings, setGameRecordings] = useState<GameVideoRecording[]>([]);
+  const [gameScanActive, setGameScanActive] = useState(false);
+  const [gameScanPaused, setGameScanPaused] = useState(false);
+  const [detectedGameName, setDetectedGameName] = useState<string>(
+    () => loadSavedScanProfile()?.gameName || ''
+  );
+
   const [mode, setMode] = useState<PcControlMode>('disconnected');
   const [connecting, setConnecting] = useState(false);
   const [agentVersion, setAgentVersion] = useState<string | null>(null);
@@ -179,6 +206,19 @@ export function RemotePcControlView({
   const presetRef = useRef(activePreset);
   const voiceNarrationRef = useRef(voiceNarration);
   const scanProfileRef = useRef(scanProfile);
+  const gameAssetsRef = useRef<GameMemoryAsset[]>(gameAssets);
+  const detectedGameNameRef = useRef<string>(detectedGameName);
+  const gameScanTokenRef = useRef(0);
+  const gameScanPausedRef = useRef(false);
+  const recorderRef = useRef<GameplayFrameRecorder | null>(null);
+  const activeMissionPhotosRef = useRef<
+    Array<{ name: string; kind: 'machine' | 'item'; imageDataUrl: string }>
+  >([]);
+  const activeMissionMetaRef = useRef<{
+    instruction: string;
+    gameName: string;
+    history: string[];
+  } | null>(null);
   const lastSpokenAtRef = useRef(0);
   const lastSpokenTextRef = useRef('');
   const screenSizeRef = useRef(screenSize);
@@ -236,6 +276,26 @@ export function RemotePcControlView({
     screenSizeRef.current = screenSize;
   }, [screenSize]);
 
+  useEffect(() => {
+    gameAssetsRef.current = gameAssets;
+  }, [gameAssets]);
+
+  useEffect(() => {
+    detectedGameNameRef.current = detectedGameName;
+  }, [detectedGameName]);
+
+  useEffect(() => {
+    let alive = true;
+    void Promise.all([loadAllGameAssets(), loadAllGameRecordings()]).then(([assets, recs]) => {
+      if (!alive) return;
+      setGameAssets(assets);
+      setGameRecordings(recs);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   // Owner override decay countdown
   useEffect(() => {
     if (ownerOverrideRemaining <= 0) {
@@ -273,12 +333,22 @@ export function RemotePcControlView({
 
   const disconnectBridge = useCallback(() => {
     runTokenRef.current += 1;
+    gameScanTokenRef.current += 1;
+    gameScanPausedRef.current = false;
     pausedRef.current = false;
     ownerOverrideRef.current = false;
     setOwnerOverrideRemaining(0);
     setRunStatus('idle');
     setIsScanning(false);
+    setGameScanActive(false);
+    setGameScanPaused(false);
     setScanBoxes([]);
+    if (recorderRef.current) {
+      const activeRec = recorderRef.current;
+      recorderRef.current = null;
+      void activeRec.stop().catch(() => {});
+    }
+    activeMissionMetaRef.current = null;
     setConnecting(false);
     setMode('disconnected');
     setAgentVersion(null);
@@ -307,6 +377,12 @@ export function RemotePcControlView({
   useEffect(() => {
     return () => {
       runTokenRef.current += 1;
+      gameScanTokenRef.current += 1;
+      if (recorderRef.current) {
+        const activeRec = recorderRef.current;
+        recorderRef.current = null;
+        void activeRec.stop().catch(() => {});
+      }
       if (wsRef.current) {
         try {
           wsRef.current.close();
@@ -562,15 +638,6 @@ export function RemotePcControlView({
     []
   );
 
-  const stopMission = useCallback(() => {
-    runTokenRef.current += 1;
-    pausedRef.current = false;
-    setIsScanning(false);
-    sendScanFx(false, [], '');
-    setLastPointer(null);
-    setRunStatus((prev) => (prev === 'done' ? 'done' : 'idle'));
-  }, [sendScanFx]);
-
   const waitIfPausedOrOwner = useCallback(async (token: number): Promise<boolean> => {
     while (runTokenRef.current === token) {
       if (!pausedRef.current && !ownerOverrideRef.current) {
@@ -684,6 +751,292 @@ export function RemotePcControlView({
   const announceDoneVoice = useCallback(async () => {
     await speakPhraseOnPc('Bitti Efendim!', 'done', true);
   }, [speakPhraseOnPc]);
+
+  const finalizeMissionRecording = useCallback(
+    async (opts?: { speakSummary?: boolean; thenDoneVoice?: boolean }) => {
+      const recorder = recorderRef.current;
+      const meta = activeMissionMetaRef.current;
+      recorderRef.current = null;
+      activeMissionMetaRef.current = null;
+      if (!recorder || !meta) {
+        if (opts?.thenDoneVoice) {
+          await announceDoneVoice();
+        }
+        return;
+      }
+
+      const capturedPhotos = activeMissionPhotosRef.current.slice(0, 12);
+      activeMissionPhotosRef.current = [];
+      const recResult = await recorder.stop();
+
+      let summary = '';
+      try {
+        const resp = await fetch('/api/pc-control/video-summary', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            instruction: meta.instruction,
+            gameName: meta.gameName || 'Oyun',
+            durationSec: recResult.durationSec,
+            stepsTaken: meta.history.slice(-30),
+            capturedAssetNames: Array.from(new Set(capturedPhotos.map((p) => p.name))).slice(0, 20),
+            keyFramesBase64: recResult.keyFrames.slice(0, 6),
+          }),
+        });
+        const raw = await resp.text();
+        if (resp.ok && raw) {
+          const parsed = JSON.parse(raw) as { summary?: string };
+          if (parsed.summary) summary = parsed.summary.trim();
+        }
+      } catch {
+        // Fallback below
+      }
+
+      if (!summary) {
+        summary = `${recResult.durationSec} sn içinde ${meta.history.length} hamle kaydedildi.`;
+      }
+
+      const recording: GameVideoRecording = {
+        id: makeId('vid'),
+        gameName: meta.gameName || 'Oyun',
+        instruction: meta.instruction,
+        createdAt: Date.now(),
+        durationSec: recResult.durationSec,
+        mimeType: recResult.mimeType,
+        summary,
+        stepsTaken: meta.history.slice(-30),
+        capturedPhotos,
+        ...(recResult.blob ? { videoBlob: recResult.blob } : {}),
+      };
+
+      setGameRecordings((prev) => [recording, ...prev].slice(0, 30));
+      void putGameRecording(recording);
+
+      appendLog({
+        kind: 'info',
+        title: `Video kaydedildi (${recResult.durationSec} sn)`,
+        detail: summary,
+        ...(capturedPhotos.length > 0 ? { photos: capturedPhotos.slice(0, 6) } : {}),
+      });
+
+      if (opts?.speakSummary && voiceNarrationRef.current) {
+        const spoken = opts.thenDoneVoice ? `Bitti Efendim! ${summary}` : summary;
+        await speakPhraseOnPc(spoken.slice(0, 140), opts.thenDoneVoice ? 'done' : 'idle', true);
+      } else if (opts?.thenDoneVoice) {
+        await announceDoneVoice();
+      }
+    },
+    [announceDoneVoice, appendLog, speakPhraseOnPc]
+  );
+
+  const stopMission = useCallback(() => {
+    runTokenRef.current += 1;
+    pausedRef.current = false;
+    setIsScanning(false);
+    sendScanFx(false, [], '');
+    setLastPointer(null);
+    setRunStatus((prev) => (prev === 'done' ? 'done' : 'idle'));
+    if (recorderRef.current) {
+      void finalizeMissionRecording({ speakSummary: false, thenDoneVoice: false });
+    }
+  }, [finalizeMissionRecording, sendScanFx]);
+
+  const saveGameSnapshotsFromFrame = useCallback(
+    async (
+      rawBase64Jpeg: string,
+      gameName: string,
+      detections: GameAssetDetectionInput[]
+    ): Promise<Array<{ name: string; kind: 'machine' | 'item'; imageDataUrl: string }>> => {
+      if (!detections.length || !rawBase64Jpeg) return [];
+      const cleanGame = (gameName || detectedGameNameRef.current || 'Oyun').trim().slice(0, 60);
+      const now = Date.now();
+      const newAssets: GameMemoryAsset[] = [];
+
+      for (const det of detections) {
+        const imageDataUrl = await cropNormalizedImageDataUrl(rawBase64Jpeg, det.cropBox, 300);
+        newAssets.push({
+          id: slugifyAssetKey(cleanGame, det.kind, det.name),
+          gameName: cleanGame,
+          name: det.name,
+          kind: det.kind,
+          imageDataUrl,
+          ...(det.parentMachine ? { parentMachine: det.parentMachine } : {}),
+          ...(det.recipeNeeds && det.recipeNeeds.length > 0 ? { recipeNeeds: det.recipeNeeds } : {}),
+          ...(det.note ? { note: det.note } : {}),
+          capturedAt: now,
+        });
+      }
+
+      if (newAssets.length === 0) return [];
+      setGameAssets((prev) => mergeGameAssets(prev, newAssets));
+      void putGameAssets(newAssets);
+
+      return newAssets
+        .filter((a) => Boolean(a.imageDataUrl))
+        .map((a) => ({ name: a.name, kind: a.kind, imageDataUrl: a.imageDataUrl }));
+    },
+    []
+  );
+
+  const togglePausePassiveGameScan = useCallback(() => {
+    setGameScanPaused((prev) => {
+      const next = !prev;
+      gameScanPausedRef.current = next;
+      sendAgentStatus(
+        next ? 'Oyun taraması duraklatıldı' : 'Oyun taranıyor — kontrol sende',
+        next ? 'paused' : 'scanning'
+      );
+      appendLog({
+        kind: 'scan',
+        title: next ? 'Oyun taraması duraklatıldı' : 'Oyun taraması devam ediyor',
+        detail: next
+          ? 'Hazır olduğunda Devam’a bas veya Bitir ile kapat.'
+          : 'Ekran pasif olarak izleniyor; fare kontrolü tamamen sende.',
+      });
+      return next;
+    });
+  }, [appendLog, sendAgentStatus]);
+
+  const finishPassiveGameScan = useCallback(() => {
+    gameScanTokenRef.current += 1;
+    gameScanPausedRef.current = false;
+    setGameScanActive(false);
+    setGameScanPaused(false);
+    sendAgentStatus('Oyun taraması tamamlandı', 'done');
+    appendLog({
+      kind: 'done',
+      title: 'Oyun taraması bitirildi',
+      detail: `Toplam ${gameAssetsRef.current.length} oyun makinesi ve malzeme resmi hafızada.`,
+    });
+    void speakPhraseOnPc('Oyun taraması tamamlandı Efendim!', 'done', true);
+  }, [appendLog, sendAgentStatus, speakPhraseOnPc]);
+
+  const startPassiveGameScan = useCallback(async () => {
+    if (mode !== 'connected' || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setConnectionError('Oyun taraması için önce Ana PC köprüsüne bağlanın.');
+      return;
+    }
+
+    // Never control mouse/keyboard and never flash the green overlay in passive mode.
+    setConnectionError(null);
+    setIsScanning(false);
+    sendScanFx(false, [], '');
+    gameScanPausedRef.current = false;
+    setGameScanPaused(false);
+    setGameScanActive(true);
+    setMobilePane('screen');
+
+    const token = ++gameScanTokenRef.current;
+    const seenInSession = new Set<string>();
+
+    sendAgentStatus('Oyun taranıyor — kontrol sende', 'scanning');
+    appendLog({
+      kind: 'scan',
+      title: 'Oyun Tarama Alanı açıldı (Pasif)',
+      detail:
+        'Kontrol sende! Oyunu ve makineleri kendin aç; Helyume fareye dokunmadan temiz resimlerini çekip kaydeder.',
+    });
+    speakNarrationThrottled('Oyun taraması başladı, kontrol sende Efendim', 'scanning', true);
+
+    try {
+      while (gameScanTokenRef.current === token) {
+        if (gameScanPausedRef.current) {
+          await sleep(260);
+          continue;
+        }
+
+        let shot;
+        try {
+          shot = await captureMainPcScreen();
+        } catch {
+          if (gameScanTokenRef.current !== token) return;
+          await sleep(900);
+          continue;
+        }
+        if (gameScanTokenRef.current !== token) return;
+        if (gameScanPausedRef.current) continue;
+
+        type GameScanPayload = {
+          gameName?: string;
+          observation?: string;
+          speechText?: string;
+          assets?: unknown;
+          engine?: string;
+          latencyMs?: number;
+          error?: string;
+        };
+
+        let data: GameScanPayload | null = null;
+        try {
+          const resp = await fetch('/api/pc-control/game-scan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              screenshotBase64: shot.imageBase64,
+              gameName: detectedGameNameRef.current || undefined,
+              knownAssetNames: gameAssetsRef.current.map((a) => a.name).slice(0, 60),
+              thinkingPreset: presetRef.current,
+            }),
+          });
+          const raw = await resp.text();
+          if (resp.ok && raw) {
+            data = JSON.parse(raw) as GameScanPayload;
+          }
+        } catch {
+          data = null;
+        }
+
+        if (gameScanTokenRef.current !== token) return;
+        if (data) {
+          const gName = (data.gameName || detectedGameNameRef.current || 'Oyun').trim();
+          if (gName && gName !== detectedGameNameRef.current) {
+            setDetectedGameName(gName);
+          }
+
+          const detections = sanitizeGameAssetDetections(data.assets);
+          const newlyNamed = detections.filter(
+            (d) => !seenInSession.has(`${d.kind}:${d.name.toLowerCase()}`)
+          );
+          if (detections.length > 0) {
+            const photos = await saveGameSnapshotsFromFrame(shot.imageBase64, gName, detections);
+            for (const d of detections) {
+              seenInSession.add(`${d.kind}:${d.name.toLowerCase()}`);
+            }
+
+            if (newlyNamed.length > 0 || photos.length > 0) {
+              appendLog({
+                kind: 'scan',
+                title: data.observation || `${detections.length} oyun öğesi kaydedildi`,
+                detail: detections.map((d) => d.name).join(' · '),
+                meta: `${data.engine ?? 'gemini'} · ${data.latencyMs ?? 0} ms`,
+                ...(photos.length > 0 ? { photos: photos.slice(0, 6) } : {}),
+              });
+            }
+
+            if (newlyNamed.length > 0 && data.speechText) {
+              speakNarrationThrottled(data.speechText, 'scanning', false);
+            }
+          }
+        }
+
+        await sleep(1600);
+      }
+    } finally {
+      if (gameScanTokenRef.current === token) {
+        gameScanPausedRef.current = false;
+        setGameScanActive(false);
+        setGameScanPaused(false);
+      }
+    }
+  }, [
+    appendLog,
+    captureMainPcScreen,
+    mode,
+    saveGameSnapshotsFromFrame,
+    sendAgentStatus,
+    sendScanFx,
+    speakNarrationThrottled,
+  ]);
 
   const testVoiceFeedback = useCallback(async () => {
     if (testingVoice) return;
@@ -972,6 +1325,12 @@ export function RemotePcControlView({
 
       if (overrideInstruction) setCommandInput(overrideInstruction);
       setConnectionError(null);
+      if (gameScanActive) {
+        gameScanTokenRef.current += 1;
+        gameScanPausedRef.current = false;
+        setGameScanActive(false);
+        setGameScanPaused(false);
+      }
       setIsScanning(false);
       sendScanFx(false, [], '');
       setRunStatus('running');
@@ -990,9 +1349,24 @@ export function RemotePcControlView({
       let lastActionSig = '';
       let repeatCount = 0;
 
+      // Start silent WebM gameplay recorder (records clean raw screenshots).
+      const inferredGame =
+        detectedGameNameRef.current ||
+        scanProfileRef.current?.gameName ||
+        (/hay\s*day/i.test(instruction) ? 'Hay Day' : 'Oyun');
+      activeMissionPhotosRef.current = [];
+      activeMissionMetaRef.current = {
+        instruction,
+        gameName: inferredGame,
+        history,
+      };
+      const recorder = new GameplayFrameRecorder();
+      recorder.start(960, 540);
+      recorderRef.current = recorder;
+
       appendLog({
         kind: 'info',
-        title: 'Görev başlatıldı',
+        title: 'Görev başlatıldı (Video kaydı aktif)',
         detail: instruction,
       });
       speakNarrationThrottled('Hemen başlıyorum Efendim', 'working', true);
@@ -1005,6 +1379,7 @@ export function RemotePcControlView({
           setStepCount(turn);
           const shot = await captureMainPcScreen();
           if (runTokenRef.current !== token) return;
+          void recorderRef.current?.pushFrame(shot.imageBase64);
 
           const stuckHint =
             repeatCount >= 2
@@ -1018,11 +1393,17 @@ export function RemotePcControlView({
             observation?: string;
             thought?: string;
             scratchpad?: string;
+            captureSnapshots?: unknown;
             needsVerificationPass?: boolean;
             engine?: string;
             latencyMs?: number;
             error?: string;
           };
+
+          const gameAssetsSummary = formatGameAssetsForPrompt(
+            gameAssetsRef.current,
+            detectedGameNameRef.current || scanProfileRef.current?.gameName
+          );
 
           let data: StepResponsePayload | null = null;
           let lastStepErr = 'Sunucu yanıtı alınamadı.';
@@ -1044,6 +1425,7 @@ export function RemotePcControlView({
                   screenDiffPct: shot.screenDiffPct,
                   openWindows: shot.openWindows,
                   scanProfile: scanProfileRef.current,
+                  gameAssetsSummary: gameAssetsSummary || undefined,
                   executedSteps: executedActionsCount,
                   verifyCompletion: verifyNextTurn,
                   stuckHint,
@@ -1093,12 +1475,26 @@ export function RemotePcControlView({
             setScratchpadNote(scratchpad);
           }
 
-          if (data.observation || data.thought) {
+          const rawSnapshots = sanitizeGameAssetDetections(data.captureSnapshots);
+          const snappedPhotos =
+            rawSnapshots.length > 0
+              ? await saveGameSnapshotsFromFrame(
+                  shot.imageBase64,
+                  detectedGameNameRef.current || scanProfileRef.current?.gameName || inferredGame,
+                  rawSnapshots
+                )
+              : [];
+          if (snappedPhotos.length > 0) {
+            activeMissionPhotosRef.current.push(...snappedPhotos);
+          }
+
+          if (data.observation || data.thought || snappedPhotos.length > 0) {
             appendLog({
               kind: 'thought',
               title: data.observation || 'Ekran incelendi',
               detail: data.thought,
               meta: `${data.engine ?? 'gemini'} · ${data.latencyMs ?? 0} ms`,
+              ...(snappedPhotos.length > 0 ? { photos: snappedPhotos.slice(0, 6) } : {}),
             });
             if (data.thought) {
               speakNarrationThrottled(data.thought, 'working');
@@ -1135,7 +1531,7 @@ export function RemotePcControlView({
               title: 'Bitti Efendim!',
               detail: actions[0].evidence || actions[0].reason,
             });
-            void announceDoneVoice();
+            await finalizeMissionRecording({ speakSummary: true, thenDoneVoice: true });
             return;
           }
 
@@ -1216,15 +1612,18 @@ export function RemotePcControlView({
           title: 'Görev durduruldu',
           detail: msg,
         });
+        await finalizeMissionRecording({ speakSummary: false, thenDoneVoice: false });
       }
     },
     [
-      announceDoneVoice,
       appendLog,
       captureMainPcScreen,
       commandInput,
       executeMainPcAction,
+      finalizeMissionRecording,
+      gameScanActive,
       mode,
+      saveGameSnapshotsFromFrame,
       sendAgentStatus,
       sendScanFx,
       speakNarrationThrottled,
@@ -1289,7 +1688,7 @@ export function RemotePcControlView({
           </button>
 
           <div className="flex items-center gap-2.5">
-            <PixelGlobeIcon size={24} scanning={isScanning} active={isRunning} />
+            <PixelGlobeIcon size={24} scanning={isScanning || gameScanActive} active={isRunning} />
             <h1 className="font-display text-sm font-semibold tracking-tight text-white whitespace-nowrap">
               Ana PC Kontrolü
             </h1>
@@ -1623,6 +2022,26 @@ export function RemotePcControlView({
                   <span className="text-[#868A94]">Türkçe Q</span>
                 </div>
                 <div className="flex items-center gap-1.5">
+                  {gameScanActive && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={togglePausePassiveGameScan}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-400/45 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {gameScanPaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+                        <span>{gameScanPaused ? 'Devam' : 'Durdur'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={finishPassiveGameScan}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/45 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/30 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Square className="h-3 w-3" />
+                        <span>Bitir</span>
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => void testVoiceFeedback()}
@@ -1645,7 +2064,17 @@ export function RemotePcControlView({
 
               {/* Screen Surface */}
               <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-3">
-                {ownerOverrideRemaining > 0 && (
+                {gameScanActive && (
+                  <div className="absolute inset-x-4 top-4 z-30 flex items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-[#231E12]/95 px-4 py-2 text-xs text-amber-100 shadow-lg backdrop-blur">
+                    <span className="truncate">
+                      {gameScanPaused
+                        ? 'Pasif oyun taraması duraklatıldı — hazır olduğunda Devam’a bas.'
+                        : `Pasif oyun taraması aktif (${detectedGameName || 'Oyun'}) — kontrol sende, resimler sessizce kaydediliyor.`}
+                    </span>
+                  </div>
+                )}
+
+                {ownerOverrideRemaining > 0 && !gameScanActive && (
                   <div className="absolute inset-x-4 top-4 z-30 flex items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-[#231E12]/95 px-4 py-2.5 text-xs text-amber-100 shadow-lg backdrop-blur">
                     <div className="flex items-center gap-2">
                       <Hand className="h-4 w-4 text-amber-300" />
@@ -1821,6 +2250,31 @@ export function RemotePcControlView({
               )}
             </div>
 
+            {/* Passive Game Scanner + Saved Assets & Gameplay Videos Panel */}
+            <GameMemoryPanel
+              assets={gameAssets}
+              recordings={gameRecordings}
+              connected={mode === 'connected'}
+              gameScanActive={gameScanActive}
+              gameScanPaused={gameScanPaused}
+              isBusy={isRunning || isScanning}
+              onStartGameScan={() => void startPassiveGameScan()}
+              onTogglePauseGameScan={togglePausePassiveGameScan}
+              onFinishGameScan={finishPassiveGameScan}
+              onDeleteAsset={(id) => {
+                setGameAssets((prev) => prev.filter((a) => a.id !== id));
+                void deleteGameAsset(id);
+              }}
+              onClearAssets={() => {
+                setGameAssets([]);
+                void clearAllGameAssets();
+              }}
+              onDeleteRecording={(id) => {
+                setGameRecordings((prev) => prev.filter((r) => r.id !== id));
+                void deleteGameRecording(id);
+              }}
+            />
+
             {/* Active Autonomous Goal */}
             {understoodGoal ? (
               <div className="rounded-xl border border-white/[0.1] bg-[#18191D] p-3.5">
@@ -1893,6 +2347,34 @@ export function RemotePcControlView({
                     </div>
                     {entry.detail && (
                       <p className="mt-1 leading-relaxed text-[#B8BCC4]">{entry.detail}</p>
+                    )}
+                    {entry.photos && entry.photos.length > 0 && (
+                      <div className="mt-2 flex gap-1.5 overflow-x-auto pb-0.5">
+                        {entry.photos.map((photo, idx) => (
+                          <div
+                            key={`${entry.id}-photo-${idx}`}
+                            className="w-20 shrink-0 overflow-hidden rounded-lg border border-white/[0.1] bg-[#111214]"
+                          >
+                            <img
+                              src={photo.imageDataUrl}
+                              alt={photo.name}
+                              className="h-14 w-full object-cover"
+                            />
+                            <div className="px-1.5 py-0.5">
+                              <p className="truncate text-[9.5px] font-medium text-white">
+                                {photo.name}
+                              </p>
+                              <p
+                                className={`text-[8.5px] ${
+                                  photo.kind === 'machine' ? 'text-amber-300' : 'text-emerald-300'
+                                }`}
+                              >
+                                {photo.kind === 'machine' ? 'Makine' : 'Malzeme'}
+                              </p>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     )}
                     {entry.meta && (
                       <div className="mt-1 font-mono text-[10px] tabular-nums text-[#868A94]">

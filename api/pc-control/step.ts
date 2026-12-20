@@ -33,6 +33,7 @@ export async function POST(request: Request): Promise<Response> {
     engineMode?: unknown;
     thinkingPreset?: unknown;
     scanProfile?: unknown;
+    gameAssetsSummary?: unknown;
     openWindows?: unknown;
   };
 
@@ -80,6 +81,11 @@ export async function POST(request: Request): Promise<Response> {
         ? (body.scanProfile as PcScanProfile)
         : null;
 
+    const gameAssetsSummary =
+      typeof body.gameAssetsSummary === 'string'
+        ? body.gameAssetsSummary.trim().slice(0, 4500)
+        : undefined;
+
     const result = await planNextDesktopActions({
       instruction,
       screenshotBase64: screenshotBase64 || aiScreenshotBase64,
@@ -99,6 +105,7 @@ export async function POST(request: Request): Promise<Response> {
       engineMode,
       thinkingPreset,
       scanProfile,
+      gameAssetsSummary,
       openWindows,
     });
 
@@ -109,6 +116,7 @@ export async function POST(request: Request): Promise<Response> {
       observation: result.observation,
       thought: result.thought,
       scratchpad: result.scratchpad,
+      captureSnapshots: result.captureSnapshots,
       checklist: result.checklist,
       completedChecklistCount: result.completedChecklistCount,
       needsVerificationPass: result.needsVerificationPass,

@@ -45,6 +45,11 @@ export interface DesktopAgentLogEntry {
   title: string;
   detail?: string;
   meta?: string;
+  photos?: Array<{
+    name: string;
+    kind: 'machine' | 'item';
+    imageDataUrl: string;
+  }>;
 }
 
 export type PcScanDetectionKind = 'app' | 'game' | 'building' | 'item' | 'ui';
