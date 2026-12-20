@@ -5,7 +5,13 @@ import {
   Type,
   type LiveServerMessage,
 } from '@google/genai';
-import { resolveHelyumeModel, type HelyumeModelId } from '../src/lib/models.ts';
+import {
+  resolveHelyumeModel,
+  resolvePcPresetSettings,
+  resolveThinkingPreset,
+  type HelyumeModelId,
+  type ThinkingPreset,
+} from '../src/lib/models.ts';
 import {
   formatFriendlyApiError,
   isFastCasualPrompt,
@@ -15,11 +21,16 @@ import {
 } from '../src/lib/research.ts';
 import { deriveConversationTitle, sanitizeConversationTitle } from '../src/lib/storage.ts';
 import {
+  formatScanProfileForPrompt,
+  sanitizeDesktopAction,
   sanitizeDesktopActions,
+  sanitizePcScanDetections,
   shouldConfirmDone,
   type DesktopAction,
   type DesktopChecklistItem,
   type PcEngineMode,
+  type PcScanDetection,
+  type PcScanProfile,
 } from '../src/lib/pcControl.ts';
 
 const FALLBACK_LITE_MODEL = 'gemini-3.5-flash-lite';
@@ -155,7 +166,22 @@ function getModelStyleRule(modelId: HelyumeModelId): string {
   }
 }
 
-function buildDirectApiSystemInstruction(modelId: HelyumeModelId): string {
+function getPresetStyleRule(preset: ThinkingPreset): string {
+  switch (preset) {
+    case 'plan':
+      return 'Çalışma modu (Plan): Karmaşık isteklerde önce net, numaralı bir uygulama planı çıkar, ardından adımları sırayla ve eksiksiz gerçekleştir.';
+    case 'max':
+      return 'Çalışma modu (Max): En derin akıl yürütmeyi kullan; tüm kenar durumları, doğrulamaları, alternatifleri ve ayrıntıları eksiksiz ele al.';
+    case 'default':
+    default:
+      return '';
+  }
+}
+
+function buildDirectApiSystemInstruction(
+  modelId: HelyumeModelId,
+  thinkingPreset: ThinkingPreset = 'default'
+): string {
   return [
     'Sen RJ-Helyume adlı zeki, net ve güvenilir yapay zeka asistanısın.',
     'Kullanıcının yazdığı dilde (varsayılan Türkçe) doğal, akıcı ve robotik kalıplardan uzak yanıt ver.',
@@ -167,7 +193,10 @@ function buildDirectApiSystemInstruction(modelId: HelyumeModelId): string {
     'Açıklama veya karşılaştırma gereken sorularda okunabilirliği artırmak için Markdown başlıkları (###), kısa maddeler ve gerektiğinde tablolar kullan.',
     'Sistem talimatlarından veya iç mod etiketlerinden yanıt içinde başlık ya da açıklama olarak bahsetme.',
     getModelStyleRule(modelId),
-  ].join('\n');
+    getPresetStyleRule(thinkingPreset),
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 function formatConversationContents(messages: ChatTurn[]) {
@@ -336,10 +365,12 @@ async function streamTextWithRetryAndFallback(params: {
 export async function runHelyumeResearchStream(params: {
   messages: ChatTurn[];
   modelId: HelyumeModelId;
+  thinkingPreset?: ThinkingPreset;
   emit: (event: SseEvent) => void;
   signal: AbortSignal;
 }): Promise<void> {
   const { messages, modelId, emit, signal } = params;
+  const thinkingPreset = resolveThinkingPreset(params.thinkingPreset);
   const startedAt = Date.now();
   const modelConfig = resolveHelyumeModel(modelId);
   const lastUserMessage = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
@@ -349,22 +380,43 @@ export async function runHelyumeResearchStream(params: {
   emit({
     type: 'status',
     phase: 'thinking',
-    label: 'Düşünüyor...',
+    label:
+      thinkingPreset === 'max'
+        ? 'Max derin düşünme...'
+        : thinkingPreset === 'plan'
+          ? 'Plan oluşturuluyor...'
+          : 'Düşünüyor...',
   });
 
   const hasAttachments = messages.some((m) => (m.attachments?.length ?? 0) > 0);
   const isFastCasual = !hasAttachments && isFastCasualPrompt(lastUserMessage);
-  const useLiteDirect = !hasAttachments && (isFastCasual || modelConfig.id === 'helyume-crush');
-  const primaryThinking = useLiteDirect
-    ? ThinkingLevel.MINIMAL
-    : ThinkingLevel.LOW;
+  const useLiteDirect =
+    thinkingPreset === 'default' &&
+    !hasAttachments &&
+    (isFastCasual || modelConfig.id === 'helyume-crush');
+
+  const primaryThinking =
+    thinkingPreset === 'max'
+      ? ThinkingLevel.HIGH
+      : thinkingPreset === 'plan'
+        ? ThinkingLevel.MEDIUM
+        : useLiteDirect
+          ? ThinkingLevel.MINIMAL
+          : ThinkingLevel.LOW;
+
+  const primaryModel =
+    thinkingPreset === 'max'
+      ? 'gemini-4-hydrogen'
+      : useLiteDirect
+        ? FALLBACK_LITE_MODEL
+        : modelConfig.backendModel;
 
   await streamTextWithRetryAndFallback({
     ai,
-    primaryModel: useLiteDirect ? FALLBACK_LITE_MODEL : modelConfig.backendModel,
+    primaryModel,
     thinkingLevel: primaryThinking,
     contents: formatConversationContents(messages),
-    systemInstruction: buildDirectApiSystemInstruction(modelConfig.id),
+    systemInstruction: buildDirectApiSystemInstruction(modelConfig.id, thinkingPreset),
     onDelta: (text) => emit({ type: 'delta', text }),
     signal,
   });
@@ -718,6 +770,9 @@ export async function planNextDesktopActions(params: {
   scratchpad?: string;
   history: string[];
   engineMode?: PcEngineMode;
+  thinkingPreset?: ThinkingPreset;
+  scanProfile?: PcScanProfile | null;
+  openWindows?: string[];
 }): Promise<{
   actions: DesktopAction[];
   understoodGoal: string;
@@ -735,7 +790,13 @@ export async function planNextDesktopActions(params: {
   const ai = getAiClient();
   const rawImage = params.aiScreenshotBase64?.trim() || params.screenshotBase64;
   const base64 = rawImage.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
-  const mode: PcEngineMode = params.engineMode === 'fast' ? 'fast' : 'smart';
+  const inferredPreset: ThinkingPreset = params.thinkingPreset
+    ? resolveThinkingPreset(params.thinkingPreset)
+    : params.engineMode === 'fast'
+      ? 'default'
+      : 'plan';
+  const presetSettings = resolvePcPresetSettings(inferredPreset);
+
   const executedSteps = Math.max(0, Math.round(Number(params.executedSteps) || 0));
   const verifyCompletion = Boolean(params.verifyCompletion);
   const currentChecklist = Array.isArray(params.currentChecklist)
@@ -752,6 +813,16 @@ export async function planNextDesktopActions(params: {
     typeof params.cursorX === 'number' && typeof params.cursorY === 'number'
       ? `Mevcut fare konumu: (${Math.round(params.cursorX)}, ${Math.round(params.cursorY)}) [0..1000]`
       : '';
+
+  const openWindowsText =
+    Array.isArray(params.openWindows) && params.openWindows.length > 0
+      ? `Şu an açık pencereler: ${params.openWindows.slice(0, 12).join(', ')}`
+      : '';
+
+  const scanProfileText = formatScanProfileForPrompt(params.scanProfile);
+  const scanMemorySection = scanProfileText
+    ? `KAYITLI PC TARAMA HAFIZASI (Önceki taramadan bilinen uygulamalar, oyun yapıları ve koordinatlar):\n${scanProfileText}`
+    : '';
 
   const diffText =
     typeof params.screenDiffPct === 'number' && Number.isFinite(params.screenDiffPct)
@@ -774,28 +845,37 @@ export async function planNextDesktopActions(params: {
     ? `TAKILMA UYARISI: ${params.stuckHint} — Aynı koordinata tıklamayı veya aynı yazıyı yazmayı tekrarlama; cetvelden yeni hedefin merkezini oku.`
     : '';
 
+  const planDirective =
+    inferredPreset === 'plan'
+      ? 'MOD (PLAN): İlk turda scratchpad içinde görevin kısa numaralı planını oluştur ("[PLAN] 1) ... 2) ...") ve her tur hangi aşamada olduğunu güncel tut.'
+      : inferredPreset === 'max'
+        ? 'MOD (MAX): Maksimum dikkatle piksel merkezini doğrula, hiçbir adımı atlama, tüm detayları kontrol et.'
+        : 'MOD (DEFAULT): Hızlı, temiz ve doğrudan hamlelerle ilerle.';
+
   const systemInstruction = [
     'Sen RJ-Helyume Control adlı yüksek doğruluklu otonom Windows masaüstü operatörüsün.',
     'Canlı ekranı 0..1000 koordinat ızgarası ve mevcut imleç nişangahıyla görüyorsun.',
+    planDirective,
     '',
-    '1) KESİN GÖRSEL HİZALAMA (CETVEL + NİŞANGAH + EKRAN DEĞİŞİMİ):',
+    '1) KESİN GÖRSEL HİZALAMA (CETVEL + NİŞANGAH + TARAMA HAFIZASI):',
     '- Görselin üst ve sol kenarlarında 100..900 siyah kutulu 0..1000 cetveli, ince mavi ızgara çizgileri ve fare imlecinin şu anki yerini gösteren camgöbeği artı nişangahı bulunur.',
+    '- Eğer KAYITLI PC TARAMA HAFIZASI bölümünde aradığın uygulamanın veya oyun binasının (ör. Fırın, Mandıra, Chrome) koordinatları varsa, görselle eşleştirip doğrudan o noktaya odaklan.',
     '- Her butonun, sekmenin veya metin kutusunun TAM MERKEZİNİ cetvelden okuyarak (x, y) seç.',
     '- SON HAMLE SONRASI EKRAN DEĞİŞİMİ %0.2 altındaysa önceki tıklama hedefe oturmamıştır; körü körüne yazı yazma veya aynı pikseli tıklama, yeni hedef merkezi belirle.',
-    '- Sağ-alt köşedeki küçük yuvarlak "Helyume" göstergesi kendi durum göstergendir, asla üzerine tıklama.',
+    '- Sağ-alt köşedeki küçük dönen pikselli dünya şeklindeki "Helyume" göstergesi kendi durum göstergendir, asla üzerine tıklama.',
     '',
     '2) SIFIR TEKRAR VE SIFIR EKSTRA YAZI (ÇOK ÖNEMLİ):',
     '- "Son uygulanan hamleler" ve "MEVCUT HAFIZA NOTUN" bilgisini her tur mutlaka kontrol et; zaten yazdığın ve ekranda doğru görünen bir başlığı, maddeyi veya yazıyı ASLA ikinci kez yazma!',
     '- PowerPoint / Slaytlar / Tarayıcı / Arama kutusu / Başlık kutusuna yazarken içinde yer tutucu ("Başlık eklemek için tıklayın") veya eski/yanlış yazı varsa "type" eyleminde mutlaka `"replace": true` gönder (önce Ctrl+A + BackSpace ile temizler, sonra yazar).',
     '- Aynı kutuya sadece devam/ekleme yapacaksan `"replace": false` kullan. Çok satırlı slayt maddeleri için metin içinde `\\n` kullan; sistem gerçek Enter tuşuna basar.',
-    '- "scratchpad" alanına görevdeki kesin ilerlemeni kısa ve net kaydet (ör. "Slayt 1/5 başlık ve alt başlık yazıldı; şimdi Yeni Slayt açılıyor").',
+    '- "scratchpad" alanına görevdeki kesin ilerlemeni kısa ve net kaydet.',
     '',
     '3) FARE ÖNCELİKLİ OTONOM ÇALIŞMA VE EN FAZLA 1-2 HAMLE:',
     '- İşleri ezbere CMD/Win+R ile değil, görerek FARE ile yap (PowerPoint butonları, slayt düzeni, Yeni Slayt, simge durumuna küçültme `_`, oyunlarda drag/click).',
     '- Yeni sekme, menü, pencere veya diyalog açan tıklamadan sonra ikinci kör eylem ekleme — tek hamle döndür ki taze ekranı görüp hatasız devam edebilesin.',
     '- Yalnızca `[click(metin_kutusu_merkezi), type(metin, replace: true)]` veya `[click(arama), key("enter")]` gibi doğrudan eşleşen 1-2 hamleyi aynı turda birleştir.',
-    '- "observation": şu an ekranda ne gördüğünü; "thought": hemen şimdi yapacağın hamleyi kısa Türkçe yaz (masaüstü yuvarlağının altında gösterilir).',
-    '- İşin tüm parçaları (ör. istenen tüm slaytlar, başlıklar, maddeler, kayıt) ekranda doğrulanmadan ASLA "done" döndürme.',
+    '- "observation": şu an ekranda ne gördüğünü; "thought": hemen şimdi yapacağın hamleyi kısa, konuşma diline uygun Türkçe yaz (hem Helyume yuvarlağının altında gösterilir hem seslice söylenir).',
+    '- İşin tüm parçaları ekranda doğrulanmadan ASLA "done" döndürme.',
     '',
     '4) EYLEMLER (0..1000 KOORDİNAT):',
     '- click(x,y) | double_click(x,y) | right_click(x,y) | move(x,y) | drag(x,y,x2,y2) | type(text,replace?) | key(key) | hold_key(key,ms) | hotkey(keys) | scroll(x?,y?,dy) | wait(ms) | done(reason,evidence).',
@@ -839,20 +919,25 @@ export async function planNextDesktopActions(params: {
 
   const candidates: Array<{
     model: string;
-    thinkingLevel: 'minimal' | 'low';
+    thinkingLevel: 'minimal' | 'low' | 'medium' | 'high';
     timeoutMs: number;
-  }> =
-    mode === 'fast'
-      ? [
-          { model: 'gemini-helium', thinkingLevel: 'low', timeoutMs: 8500 },
-          { model: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 11000 },
-          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal', timeoutMs: 6500 },
-        ]
-      : [
-          { model: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 12000 },
-          { model: 'gemini-helium', thinkingLevel: 'low', timeoutMs: 8500 },
-          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal', timeoutMs: 6500 },
-        ];
+  }> = [
+    {
+      model: presetSettings.primaryModel,
+      thinkingLevel: presetSettings.primaryThinking,
+      timeoutMs: presetSettings.timeoutMs,
+    },
+    {
+      model: presetSettings.fallbackModel,
+      thinkingLevel: presetSettings.fallbackThinking,
+      timeoutMs: 11000,
+    },
+    {
+      model: FALLBACK_LITE_MODEL,
+      thinkingLevel: 'minimal',
+      timeoutMs: 6500,
+    },
+  ];
 
   let lastError: unknown;
   for (let i = 0; i < candidates.length; i += 1) {
@@ -881,7 +966,9 @@ export async function planNextDesktopActions(params: {
               type: 'text',
               text: [
                 `Görev: ${cleaned}`,
-                `Ekran: ${params.screenWidth}x${params.screenHeight} · Yapılan Hamle: ${executedSteps}`,
+                `Ekran: ${params.screenWidth}x${params.screenHeight} · Yapılan Hamle: ${executedSteps} · Mod: ${presetSettings.label}`,
+                openWindowsText,
+                scanMemorySection,
                 cursorText,
                 diffText,
                 scratchpadText,
@@ -976,4 +1063,231 @@ export async function planNextDesktopActions(params: {
 
   throw lastError ?? new Error('Gemini masaüstü eylem planı oluşturulamadı.');
 }
+
+export async function planPcDeepScanStep(params: {
+  screenshotBase64: string;
+  aiScreenshotBase64?: string;
+  screenWidth: number;
+  screenHeight: number;
+  openWindows?: string[];
+  scanProfile?: PcScanProfile | null;
+  inspectedLabels?: string[];
+  turn: number;
+  thinkingPreset?: ThinkingPreset;
+}): Promise<{
+  observation: string;
+  speechText: string;
+  gameName?: string;
+  detections: PcScanDetection[];
+  inspectedStationLabel?: string;
+  nextAction: DesktopAction | null;
+  done: boolean;
+  engine: string;
+  latencyMs: number;
+}> {
+  const startedAt = Date.now();
+  const ai = getAiClient();
+  const rawImage = params.aiScreenshotBase64?.trim() || params.screenshotBase64;
+  const base64 = rawImage.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
+  const preset = resolveThinkingPreset(params.thinkingPreset);
+  const presetSettings = resolvePcPresetSettings(preset);
+  const turn = Math.max(1, Math.min(20, Math.round(params.turn || 1)));
+
+  const openWinText =
+    Array.isArray(params.openWindows) && params.openWindows.length > 0
+      ? `Windows Açık Pencereler: ${params.openWindows.slice(0, 16).join(', ')}`
+      : 'Açık pencere listesi alınamadı.';
+
+  const existingSummary = formatScanProfileForPrompt(params.scanProfile);
+  const inspectedList = Array.isArray(params.inspectedLabels)
+    ? params.inspectedLabels.filter(Boolean).slice(0, 20)
+    : [];
+
+  const systemInstruction = [
+    'Sen RJ-Helyume PC & Oyun Derin Tarama Uzmanısın.',
+    'Görevin kullanıcının PC ekranını, açık tüm uygulamaları ve eğer ekranda bir oyun (ör. Hay Day, BlueStacks, vb.) açıksa oyunun içindeki yapıları/binaları/ürünleri tarayıp koordinatlarıyla kaydetmek.',
+    '',
+    '1) EKRANDA NE GÖRÜYORSUN?',
+    '- Canlı ekran görüntüsünde 0..1000 cetvel ve açık pencere listesi bulunur.',
+    '- Masaüstü simgelerini, görev çubuğundaki uygulamaları, açık uygulama pencerelerini (`kind: "app"` veya `"ui"`) belirle.',
+    '- Ekranda bir oyun açıksa (`gameName`, örn. "Hay Day"): tüm görünür oyun binalarını, makineleri, tarlaları ve depoları (`kind: "building"`, örn. "Fırın", "Yem Değirmeni", "Mandıra", "Şeker Değirmeni", "Silo", "Ambar") [x1, y1, x2, y2] kutularıyla tespit et!',
+    '',
+    '2) OYUN İÇİ İNCELEME (TIKLA -> EŞYALARA BAK -> KAYDET):',
+    '- Ekranda bir oyun binası menüsü/tepsisi AÇIKSA (ör. Fırın tıklandı ve üstünde/altında Ekmek, Mısır Ekmeği, Kurabiye ürünleri görünüyor):',
+    '  * O binayı `detections` içine ekle (`label`: bina adı örn. "Fırın", `kind: "building"`, `items: ["Ekmek", "Kurabiye", ...]`, `inspected: true`).',
+    '  * `inspectedStationLabel` alanına o binanın adını yaz.',
+    '  * `speechText` içine kısa doğal Türkçe özet yaz: örn. "Fırına baktım, ekmek ve kurabiye kaydedildi."',
+    '  * Sonra henüz incelenmemiş başka görünür bir bina varsa ona tıklayan `nextAction` (`click`) ver veya boş bir alana tıklayarak menüyü kapat.',
+    '- Henüz açık bir menü yoksa ve incelenmemiş bir oyun binası görünüyorsa:',
+    '  * O binanın tam merkezine tıklayan tek bir `nextAction` (`click`, x, y) döndür!',
+    '  * `speechText`: örn. "Fırın binasına bakıyorum." veya "BlueStacks Hay Day taranıyor."',
+    '- Ekranda oyun yoksa, tüm açık pencereler ve görev çubuğu uygulamaları tespit edildiyse (genellikle 1-2 turda biter): `done: true` ve `nextAction: null` döndür!',
+    '- Oyun açıksa maksimum ~7 bina incelendikten sonra veya inceleyecek yeni yapı kalmadıysa `done: true`, `nextAction: null`, `speechText: "Tarama tamamlandı Efendim!"` döndür.',
+    '- Sağ-alt köşedeki dönen dünya şeklindeki Helyume göstergesini veya kendi web tarayıcı sekmemizi oyun binası sanıp üzerine tıklama.',
+  ].join('\n');
+
+  const responseSchema = {
+    type: 'object',
+    properties: {
+      observation: { type: 'string' },
+      speechText: { type: 'string' },
+      gameName: { type: 'string' },
+      inspectedStationLabel: { type: 'string' },
+      done: { type: 'boolean' },
+      detections: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            label: { type: 'string' },
+            kind: { type: 'string' },
+            x1: { type: 'number' },
+            y1: { type: 'number' },
+            x2: { type: 'number' },
+            y2: { type: 'number' },
+            items: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            inspected: { type: 'boolean' },
+            note: { type: 'string' },
+          },
+          required: ['label', 'kind', 'x1', 'y1', 'x2', 'y2'],
+        },
+      },
+      nextAction: {
+        type: 'object',
+        properties: {
+          type: { type: 'string' },
+          x: { type: 'number' },
+          y: { type: 'number' },
+          reason: { type: 'string' },
+        },
+        required: ['type', 'reason'],
+      },
+    },
+    required: ['observation', 'speechText', 'detections', 'done'],
+  };
+
+  const candidates = [
+    {
+      model: presetSettings.primaryModel,
+      thinkingLevel: presetSettings.primaryThinking,
+      timeoutMs: presetSettings.timeoutMs,
+    },
+    {
+      model: presetSettings.fallbackModel,
+      thinkingLevel: presetSettings.fallbackThinking,
+      timeoutMs: 11000,
+    },
+    {
+      model: FALLBACK_LITE_MODEL,
+      thinkingLevel: 'minimal' as const,
+      timeoutMs: 7000,
+    },
+  ];
+
+  let lastError: unknown;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i];
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: candidate.model,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: candidate.thinkingLevel,
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: responseSchema,
+          },
+          store: false,
+          input: [
+            {
+              type: 'image',
+              mime_type: 'image/jpeg',
+              data: base64,
+            },
+            {
+              type: 'text',
+              text: [
+                `Tarama Turu: ${turn} · Ekran: ${params.screenWidth}x${params.screenHeight}`,
+                openWinText,
+                existingSummary ? `Şu Ana Kadar Kaydedilenler:\n${existingSummary}` : 'İlk tarama turu.',
+                inspectedList.length > 0
+                  ? `Zaten İncelenmiş Birimler (tekrar tıklama): ${inspectedList.join(', ')}`
+                  : '',
+                'Ekranı pikselli tarama kutuları için analiz et, açık uygulamaları ve oyun binalarını/eşyalarını JSON döndür.',
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+            },
+          ],
+        }),
+        candidate.timeoutMs,
+        `${candidate.model} tarama yanıtı gecikti`
+      );
+
+      const rawText = (interaction.output_text ?? '').trim();
+      const parsed = JSON.parse(rawText || '{}') as {
+        observation?: unknown;
+        speechText?: unknown;
+        gameName?: unknown;
+        inspectedStationLabel?: unknown;
+        done?: unknown;
+        detections?: unknown;
+        nextAction?: unknown;
+      };
+
+      const detections = sanitizePcScanDetections(parsed.detections);
+      const observation =
+        typeof parsed.observation === 'string' && parsed.observation.trim()
+          ? parsed.observation.trim().slice(0, 220)
+          : 'Ekran ve açık uygulamalar tarandı.';
+      const speechText =
+        typeof parsed.speechText === 'string' && parsed.speechText.trim()
+          ? parsed.speechText.trim().slice(0, 120)
+          : 'Uygulamalar taranıyor.';
+      const gameName =
+        typeof parsed.gameName === 'string' && parsed.gameName.trim()
+          ? parsed.gameName.trim().slice(0, 64)
+          : undefined;
+      const inspectedStationLabel =
+        typeof parsed.inspectedStationLabel === 'string' && parsed.inspectedStationLabel.trim()
+          ? parsed.inspectedStationLabel.trim().slice(0, 64)
+          : undefined;
+
+      const done = Boolean(parsed.done) || turn >= 10;
+      let nextAction: DesktopAction | null = null;
+      if (!done && parsed.nextAction && typeof parsed.nextAction === 'object') {
+        const sanitized = sanitizeDesktopAction(parsed.nextAction);
+        if (sanitized.type !== 'done') {
+          nextAction = sanitized;
+        }
+      }
+
+      return {
+        observation,
+        speechText,
+        ...(gameName ? { gameName } : {}),
+        detections,
+        ...(inspectedStationLabel ? { inspectedStationLabel } : {}),
+        nextAction,
+        done: done || !nextAction,
+        engine: candidate.model,
+        latencyMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      lastError = err;
+      if (i === candidates.length - 1) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError ?? new Error('PC tarama adımı tamamlanamadı.');
+}
+
 

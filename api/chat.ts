@@ -1,4 +1,4 @@
-import { resolveHelyumeModel } from '../src/lib/models.ts';
+import { resolveHelyumeModel, resolveThinkingPreset } from '../src/lib/models.ts';
 import {
   formatFriendlyApiError,
   sanitizeChatTurns,
@@ -9,9 +9,13 @@ import { runHelyumeResearchStream } from '../server/gemini.ts';
 export const maxDuration = 60;
 
 export async function POST(request: Request): Promise<Response> {
-  let body: { messages?: unknown; model?: string } | null = null;
+  let body: { messages?: unknown; model?: string; thinkingPreset?: unknown } | null = null;
   try {
-    body = (await request.json()) as { messages?: unknown; model?: string };
+    body = (await request.json()) as {
+      messages?: unknown;
+      model?: string;
+      thinkingPreset?: unknown;
+    };
   } catch {
     return Response.json(
       { error: 'Geçersiz JSON istek gövdesi.' },
@@ -36,6 +40,7 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const modelConfig = resolveHelyumeModel(body.model);
+  const thinkingPreset = resolveThinkingPreset(body.thinkingPreset);
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream<Uint8Array>({
@@ -55,6 +60,7 @@ export async function POST(request: Request): Promise<Response> {
         await runHelyumeResearchStream({
           messages: validMessages,
           modelId: modelConfig.id,
+          thinkingPreset,
           emit,
           signal: request.signal,
         });

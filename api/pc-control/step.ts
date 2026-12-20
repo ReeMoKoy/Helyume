@@ -1,5 +1,10 @@
 import { planNextDesktopActions } from '../../server/gemini.ts';
-import type { DesktopChecklistItem, PcEngineMode } from '../../src/lib/pcControl.ts';
+import { resolveThinkingPreset } from '../../src/lib/models.ts';
+import type {
+  DesktopChecklistItem,
+  PcEngineMode,
+  PcScanProfile,
+} from '../../src/lib/pcControl.ts';
 import { formatFriendlyApiError } from '../../src/lib/research.ts';
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -26,6 +31,9 @@ export async function POST(request: Request): Promise<Response> {
     scratchpad?: unknown;
     history?: unknown;
     engineMode?: unknown;
+    thinkingPreset?: unknown;
+    scanProfile?: unknown;
+    openWindows?: unknown;
   };
 
   try {
@@ -40,6 +48,8 @@ export async function POST(request: Request): Promise<Response> {
   const aiScreenshotBase64 =
     typeof body?.aiScreenshotBase64 === 'string' ? body.aiScreenshotBase64.trim() : '';
   const engineMode: PcEngineMode = body?.engineMode === 'fast' ? 'fast' : 'smart';
+  const thinkingPreset =
+    body?.thinkingPreset !== undefined ? resolveThinkingPreset(body.thinkingPreset) : undefined;
 
   if (instruction.length < 2) {
     return jsonResponse(
@@ -62,6 +72,13 @@ export async function POST(request: Request): Promise<Response> {
     const currentChecklist = Array.isArray(body.currentChecklist)
       ? (body.currentChecklist as DesktopChecklistItem[])
       : [];
+    const openWindows = Array.isArray(body.openWindows)
+      ? body.openWindows.filter((w): w is string => typeof w === 'string').slice(0, 20)
+      : [];
+    const scanProfile =
+      body.scanProfile && typeof body.scanProfile === 'object'
+        ? (body.scanProfile as PcScanProfile)
+        : null;
 
     const result = await planNextDesktopActions({
       instruction,
@@ -80,6 +97,9 @@ export async function POST(request: Request): Promise<Response> {
       scratchpad: typeof body.scratchpad === 'string' ? body.scratchpad : undefined,
       history,
       engineMode,
+      thinkingPreset,
+      scanProfile,
+      openWindows,
     });
 
     return jsonResponse({

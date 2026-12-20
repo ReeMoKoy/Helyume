@@ -40,13 +40,39 @@ export interface DesktopChecklistItem {
 export interface DesktopAgentLogEntry {
   id: string;
   time: string;
-  kind: 'info' | 'thought' | 'action' | 'owner' | 'verify' | 'done' | 'error';
+  kind: 'info' | 'thought' | 'action' | 'owner' | 'verify' | 'done' | 'error' | 'scan';
   title: string;
   detail?: string;
   meta?: string;
 }
 
-export const DESKTOP_AGENT_VERSION = '5.1';
+export type PcScanDetectionKind = 'app' | 'game' | 'building' | 'item' | 'ui';
+
+export interface PcScanDetection {
+  id: string;
+  label: string;
+  kind: PcScanDetectionKind;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  items?: string[];
+  inspected?: boolean;
+  note?: string;
+}
+
+export interface PcScanProfile {
+  scannedAt: number;
+  screenWidth: number;
+  screenHeight: number;
+  openWindows: string[];
+  gameName?: string;
+  apps: PcScanDetection[];
+  gameStations: PcScanDetection[];
+}
+
+export const PC_SCAN_STORAGE_KEY = 'rj_helyume_pc_scan_v1';
+export const DESKTOP_AGENT_VERSION = '5.2';
 export const DEFAULT_AGENT_WS_URL = 'ws://127.0.0.1:8765';
 export const DEFAULT_OWNER_RESUME_DELAY_SEC = 0;
 export const DELAY_OPTIONS = [0, 2, 4] as const;
@@ -338,6 +364,209 @@ export function checkOwnerRelease(
   return state;
 }
 
+const ALLOWED_SCAN_KINDS = new Set<PcScanDetectionKind>([
+  'app',
+  'game',
+  'building',
+  'item',
+  'ui',
+]);
+
+export function sanitizePcScanDetection(raw: unknown, index = 0): PcScanDetection | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, 64) : '';
+  if (!label) return null;
+
+  const rawKind = typeof rec.kind === 'string' ? rec.kind.trim().toLowerCase() : 'app';
+  const kind: PcScanDetectionKind = ALLOWED_SCAN_KINDS.has(rawKind as PcScanDetectionKind)
+    ? (rawKind as PcScanDetectionKind)
+    : 'app';
+
+  const rawX1 = clampNormCoord(rec.x1 ?? rec.x ?? 450, 450);
+  const rawY1 = clampNormCoord(rec.y1 ?? rec.y ?? 450, 450);
+  const rawX2 = clampNormCoord(rec.x2 ?? rawX1 + 80, Math.min(1000, rawX1 + 80));
+  const rawY2 = clampNormCoord(rec.y2 ?? rawY1 + 80, Math.min(1000, rawY1 + 80));
+
+  const x1 = Math.min(rawX1, rawX2);
+  const y1 = Math.min(rawY1, rawY2);
+  const x2 = Math.max(Math.min(1000, x1 + 24), Math.max(rawX1, rawX2));
+  const y2 = Math.max(Math.min(1000, y1 + 24), Math.max(rawY1, rawY2));
+
+  const items = Array.isArray(rec.items)
+    ? Array.from(
+        new Set(
+          rec.items
+            .map((item) => (typeof item === 'string' ? item.trim().slice(0, 48) : ''))
+            .filter(Boolean)
+        )
+      ).slice(0, 18)
+    : undefined;
+
+  const note =
+    typeof rec.note === 'string' && rec.note.trim() ? rec.note.trim().slice(0, 140) : undefined;
+  const inspected = Boolean(rec.inspected) || (items !== undefined && items.length > 0);
+  const slug = label
+    .toLowerCase()
+    .replace(/[^a-z0-9ğüşöçı]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 28);
+
+  return {
+    id:
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim().slice(0, 48)
+        : `scan-${kind}-${slug || index}-${Math.round((x1 + x2) / 2)}-${Math.round((y1 + y2) / 2)}`,
+    label,
+    kind,
+    x1,
+    y1,
+    x2,
+    y2,
+    ...(items && items.length > 0 ? { items } : {}),
+    ...(inspected ? { inspected: true } : {}),
+    ...(note ? { note } : {}),
+  };
+}
+
+export function sanitizePcScanDetections(rawList: unknown): PcScanDetection[] {
+  if (!Array.isArray(rawList)) return [];
+  const results: PcScanDetection[] = [];
+  for (let i = 0; i < rawList.length && results.length < 24; i += 1) {
+    const clean = sanitizePcScanDetection(rawList[i], i);
+    if (clean) results.push(clean);
+  }
+  return results;
+}
+
+export function createEmptyScanProfile(screenWidth = 1920, screenHeight = 1080): PcScanProfile {
+  return {
+    scannedAt: Date.now(),
+    screenWidth: Math.max(1, Math.round(screenWidth)),
+    screenHeight: Math.max(1, Math.round(screenHeight)),
+    openWindows: [],
+    apps: [],
+    gameStations: [],
+  };
+}
+
+function upsertScanList(
+  existing: PcScanDetection[],
+  incoming: PcScanDetection[],
+  maxItems = 24
+): PcScanDetection[] {
+  const next: PcScanDetection[] = existing.map((item) => ({
+    ...item,
+    ...(item.items ? { items: [...item.items] } : {}),
+  }));
+  for (const cand of incoming) {
+    const normLabel = cand.label.toLowerCase();
+    const matchIdx = next.findIndex((cur) => {
+      if (cur.label.toLowerCase() === normLabel) return true;
+      const curCx = (cur.x1 + cur.x2) / 2;
+      const curCy = (cur.y1 + cur.y2) / 2;
+      const candCx = (cand.x1 + cand.x2) / 2;
+      const candCy = (cand.y1 + cand.y2) / 2;
+      return Math.hypot(curCx - candCx, curCy - candCy) <= 45 && cur.kind === cand.kind;
+    });
+
+    if (matchIdx === -1) {
+      next.push(cand);
+    } else {
+      const prev = next[matchIdx];
+      const mergedItems = Array.from(
+        new Set([...(prev.items ?? []), ...(cand.items ?? [])])
+      ).slice(0, 18);
+      next[matchIdx] = {
+        ...prev,
+        ...cand,
+        ...(mergedItems.length > 0 ? { items: mergedItems } : {}),
+        inspected: Boolean(prev.inspected || cand.inspected || mergedItems.length > 0),
+        note: cand.note || prev.note,
+      };
+    }
+  }
+  return next.slice(0, maxItems);
+}
+
+export function mergeScanDetectionsIntoProfile(
+  profile: PcScanProfile | null | undefined,
+  update: {
+    screenWidth?: number;
+    screenHeight?: number;
+    openWindows?: string[];
+    gameName?: string;
+    detections: PcScanDetection[];
+  }
+): PcScanProfile {
+  const base = profile
+    ? {
+        ...profile,
+        openWindows: [...profile.openWindows],
+        apps: [...profile.apps],
+        gameStations: [...profile.gameStations],
+      }
+    : createEmptyScanProfile(update.screenWidth ?? 1920, update.screenHeight ?? 1080);
+
+  if (update.screenWidth && update.screenHeight) {
+    base.screenWidth = Math.max(1, Math.round(update.screenWidth));
+    base.screenHeight = Math.max(1, Math.round(update.screenHeight));
+  }
+
+  if (Array.isArray(update.openWindows) && update.openWindows.length > 0) {
+    base.openWindows = Array.from(
+      new Set([...base.openWindows, ...update.openWindows.map((w) => w.trim()).filter(Boolean)])
+    ).slice(0, 24);
+  }
+
+  if (typeof update.gameName === 'string' && update.gameName.trim()) {
+    base.gameName = update.gameName.trim().slice(0, 64);
+  }
+
+  const appItems = update.detections.filter((d) => d.kind === 'app' || d.kind === 'ui');
+  const gameItems = update.detections.filter(
+    (d) => d.kind === 'game' || d.kind === 'building' || d.kind === 'item'
+  );
+
+  base.apps = upsertScanList(base.apps, appItems, 20);
+  base.gameStations = upsertScanList(base.gameStations, gameItems, 24);
+  base.scannedAt = Date.now();
+  return base;
+}
+
+export function formatScanProfileForPrompt(profile: PcScanProfile | null | undefined): string {
+  if (!profile) return '';
+  const lines: string[] = [];
+  if (profile.openWindows.length > 0) {
+    lines.push(`Açık Windows Pencereleri: ${profile.openWindows.slice(0, 12).join(', ')}`);
+  }
+  if (profile.apps.length > 0) {
+    const appSummary = profile.apps
+      .slice(0, 12)
+      .map((app) => {
+        const cx = Math.round((app.x1 + app.x2) / 2);
+        const cy = Math.round((app.y1 + app.y2) / 2);
+        return `${app.label} @(${cx},${cy})`;
+      })
+      .join(' | ');
+    lines.push(`Taranan Uygulamalar: ${appSummary}`);
+  }
+  if (profile.gameName || profile.gameStations.length > 0) {
+    const prefix = profile.gameName ? `Oyun (${profile.gameName}) ` : 'Oyun ';
+    const stationSummary = profile.gameStations
+      .slice(0, 14)
+      .map((st) => {
+        const cx = Math.round((st.x1 + st.x2) / 2);
+        const cy = Math.round((st.y1 + st.y2) / 2);
+        const itemsTag = st.items && st.items.length > 0 ? ` [Eşyalar: ${st.items.join(', ')}]` : '';
+        return `${st.label} @(${cx},${cy})${itemsTag}`;
+      })
+      .join(' | ');
+    lines.push(`${prefix}Birimleri: ${stationSummary}`);
+  }
+  return lines.join('\n');
+}
+
 export function generateDesktopAgentPythonScript(defaultResumeDelaySec = 0): string {
   const safeDelay = Number.isFinite(defaultResumeDelaySec)
     ? Math.max(0, Math.min(10, defaultResumeDelaySec))
@@ -456,7 +685,13 @@ class HelyumeOverlay:
     def set_status(self, text: str, state: str = "working"):
         if not HAS_TK:
             return
-        self._queue.put(("status", str(text or "")[:110], str(state or "working")))
+        self._queue.put(("status", str(text or "")[:115], str(state or "working")))
+
+    def set_scan_fx(self, active: bool, boxes=None, title: str = ""):
+        if not HAS_TK:
+            return
+        safe_boxes = list(boxes or [])[:24]
+        self._queue.put(("scan_fx", bool(active), safe_boxes, str(title or "")[:80]))
 
     def _run_tk(self):
         try:
@@ -472,8 +707,8 @@ class HelyumeOverlay:
                 except Exception:
                     pass
 
-            win_w = 216
-            win_h = 132
+            win_w = 232
+            win_h = 148
             sw = root.winfo_screenwidth()
             sh = root.winfo_screenheight()
             x0 = max(12, sw - win_w - 18)
@@ -484,34 +719,84 @@ class HelyumeOverlay:
             canvas.pack(fill="both", expand=True)
 
             cx = win_w // 2
-            cy = 35
-            r = 29
+            cy = 40
+            r = 32
+
+            # Outer subtle ring around rotating pixel-dotted globe
             glow = canvas.create_oval(
-                cx - r - 3, cy - r - 3, cx + r + 3, cy + r + 3,
-                fill="#161820", outline="#A8C7FA", width=3
+                cx - r - 4, cy - r - 4, cx + r + 4, cy + r + 4,
+                fill="#0D1018", outline="#A8C7FA", width=2
             )
-            canvas.create_oval(
-                cx - r + 2, cy - r + 2, cx + r - 2, cy + r - 2,
-                fill="#1B1E29", outline=""
-            )
-            canvas.create_text(
-                cx, cy, text="Helyume", fill="#FFFFFF",
-                font=("Segoe UI", 9, "bold")
+            inner_bg = canvas.create_oval(
+                cx - r + 1, cy - r + 1, cx + r - 1, cy + r - 1,
+                fill="#111622", outline=""
             )
 
-            # Compact status card under circle (bottom-right corner)
+            # Build 3D spherical coordinates for rotating pixel-dotted globe
+            globe_lat_lon = []
+            for lat_deg in (-62, -38, -14, 14, 38, 62):
+                lat_rad = math.radians(lat_deg)
+                steps = 12 if abs(lat_deg) < 50 else 8
+                for k in range(steps):
+                    lon_rad = (2.0 * math.pi * k) / steps
+                    globe_lat_lon.append((lat_rad, lon_rad, abs(lat_deg) == 14))
+            for k in range(16):
+                globe_lat_lon.append((0.0, (2.0 * math.pi * k) / 16.0, True))
+
+            globe_dots = []
+            for _ in globe_lat_lon:
+                dot_id = canvas.create_rectangle(cx, cy, cx + 2, cy + 2, fill="#A8C7FA", outline="")
+                globe_dots.append(dot_id)
+
+            # Crisp readable Helyume badge centered over the rotating pixel globe
+            canvas.create_rectangle(
+                cx - 29, cy - 9, cx + 29, cy + 9,
+                fill="#0B0F19", outline="#2E3A54", width=1
+            )
+            title_txt = canvas.create_text(
+                cx, cy, text="Helyume", fill="#FFFFFF",
+                font=("Segoe UI", 8, "bold")
+            )
+
+            # Compact status card under the rotating globe
             pill_bg = canvas.create_rectangle(
-                10, 72, win_w - 10, 124,
-                fill="#15171E", outline="#2E3648", width=1
+                10, 82, win_w - 10, 140,
+                fill="#13161E", outline="#2E3648", width=1
             )
             status_txt = canvas.create_text(
-                win_w // 2, 98,
+                win_w // 2, 111,
                 text="Bağlantı bekleniyor...",
                 fill="#E3E3E3",
                 width=win_w - 30,
                 justify="center",
                 font=("Segoe UI", 8)
             )
+
+            # Click-through Fullscreen Scan Overlay for green flash & pixelated labels
+            scan_win = tk.Toplevel(root)
+            scan_win.overrideredirect(True)
+            scan_win.attributes("-topmost", True)
+            scan_win.configure(bg=bg_key)
+            if IS_WINDOWS:
+                try:
+                    scan_win.attributes("-transparentcolor", bg_key)
+                    scan_win.attributes("-toolwindow", True)
+                except Exception:
+                    pass
+            scan_win.geometry(f"{sw}x{sh}+0+0")
+            scan_canvas = tk.Canvas(scan_win, width=sw, height=sh, bg=bg_key, highlightthickness=0)
+            scan_canvas.pack(fill="both", expand=True)
+            if IS_WINDOWS:
+                try:
+                    scan_win.update_idletasks()
+                    hwnd = ctypes.windll.user32.GetParent(scan_win.winfo_id())
+                    if not hwnd:
+                        hwnd = scan_win.winfo_id()
+                    ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+                    ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex_style | 0x80000 | 0x20)
+                except Exception:
+                    pass
+            scan_win.withdraw()
 
             drag_state = {"x": 0, "y": 0}
 
@@ -528,12 +813,86 @@ class HelyumeOverlay:
             canvas.bind("<B1-Motion>", do_drag)
 
             colors = {
-                "idle": ("#64748B", "#E3E3E3", "#2E3648"),
-                "working": ("#A8C7FA", "#FFFFFF", "#3B4A66"),
-                "paused": ("#FBBF24", "#FEF3C7", "#785C1E"),
-                "done": ("#34D399", "#A7F3D0", "#1E6B52"),
-                "error": ("#F87171", "#FECACA", "#6E2A2A"),
+                "idle": ("#64748B", "#E3E3E3", "#2E3648", "#94A3B8", "#475569"),
+                "working": ("#A8C7FA", "#FFFFFF", "#3B4A66", "#93C5FD", "#3B82F6"),
+                "scanning": ("#34D399", "#A7F3D0", "#10B981", "#6EE7B7", "#059669"),
+                "paused": ("#FBBF24", "#FEF3C7", "#785C1E", "#FDE68A", "#B45309"),
+                "done": ("#34D399", "#A7F3D0", "#1E6B52", "#6EE7B7", "#10B981"),
+                "error": ("#F87171", "#FECACA", "#6E2A2A", "#FCA5A5", "#DC2626"),
             }
+
+            anim = {
+                "angle": 0.0,
+                "state": "idle",
+                "scan_active": False,
+                "scan_boxes": [],
+                "scan_title": "",
+                "tick": 0,
+            }
+
+            def redraw_scan_overlay():
+                scan_canvas.delete("all")
+                if not anim["scan_active"]:
+                    return
+                tick = anim["tick"]
+                flash_on = (tick % 4) < 2
+                border_col = "#34D399" if flash_on else "#059669"
+                beam_y = int(((tick * 28) % max(120, sh)))
+
+                # Flashing green perimeter + corner HUD marks
+                scan_canvas.create_rectangle(3, 3, sw - 4, sh - 4, outline=border_col, width=6 if flash_on else 3)
+                scan_canvas.create_rectangle(11, 11, sw - 12, sh - 12, outline="#10B981", width=1)
+                scan_canvas.create_line(0, beam_y, sw, beam_y, fill="#34D399", width=3)
+                scan_canvas.create_line(0, max(0, beam_y - 4), sw, max(0, beam_y - 4), fill="#065F46", width=1)
+
+                # Top-center scan banner
+                banner_txt = anim["scan_title"] or "HELYUME DERİN TARAMA AKTİF"
+                scan_canvas.create_rectangle(sw // 2 - 220, 14, sw // 2 + 220, 46, fill="#06281E", outline=border_col, width=2)
+                scan_canvas.create_text(sw // 2, 30, text=banner_txt, fill="#A7F3D0", font=("Segoe UI", 10, "bold"))
+
+                # Pixelated detection boxes + crisp label tags above each element
+                for box in anim["scan_boxes"]:
+                    try:
+                        bx1 = max(0, min(sw - 20, int((float(box.get("x1", 400)) / 1000.0) * sw)))
+                        by1 = max(0, min(sh - 20, int((float(box.get("y1", 400)) / 1000.0) * sh)))
+                        bx2 = max(bx1 + 24, min(sw - 2, int((float(box.get("x2", 520)) / 1000.0) * sw)))
+                        by2 = max(by1 + 24, min(sh - 2, int((float(box.get("y2", 520)) / 1000.0) * sh)))
+                    except Exception:
+                        continue
+
+                    label = str(box.get("label", "Nesne"))[:38]
+                    items = box.get("items") or []
+                    if isinstance(items, list) and len(items) > 0:
+                        items_str = ", ".join(str(it) for it in items[:4])
+                        tag_text = f"{label} · {items_str}"[:56]
+                    else:
+                        tag_text = label
+
+                    # Pixel-mosaic grid inside detected window/object (sparse squares so underlying app stays visible)
+                    bw = max(24, bx2 - bx1)
+                    bh = max(24, by2 - by1)
+                    cols = max(3, min(10, bw // 18))
+                    rows = max(3, min(8, bh // 18))
+                    tile_w = max(6, bw // cols)
+                    tile_h = max(6, bh // rows)
+                    for rr in range(rows):
+                        for cc in range(cols):
+                            is_edge = rr == 0 or cc == 0 or rr == rows - 1 or cc == cols - 1
+                            if is_edge or ((rr + cc + tick) % 3 == 0):
+                                px = bx1 + cc * tile_w
+                                py = by1 + rr * tile_h
+                                fill_c = "#10B981" if (rr + cc) % 2 == 0 else "#065F46"
+                                scan_canvas.create_rectangle(
+                                    px, py, min(bx2, px + tile_w - 2), min(by2, py + tile_h - 2),
+                                    fill="", outline=fill_c, width=1
+                                )
+
+                    scan_canvas.create_rectangle(bx1, by1, bx2, by2, outline="#34D399", width=2)
+                    tag_w = max(92, min(320, len(tag_text) * 7 + 18))
+                    tag_y2 = max(24, by1)
+                    tag_y1 = max(2, tag_y2 - 22)
+                    scan_canvas.create_rectangle(bx1, tag_y1, min(sw - 4, bx1 + tag_w), tag_y2, fill="#052E22", outline="#34D399", width=1)
+                    scan_canvas.create_text(bx1 + 8, (tag_y1 + tag_y2) // 2, text=tag_text, anchor="w", fill="#ECFDF5", font=("Segoe UI", 9, "bold"))
 
             def poll():
                 try:
@@ -541,59 +900,128 @@ class HelyumeOverlay:
                         item = self._queue.get_nowait()
                         if item[0] == "status":
                             _, msg, st = item
-                            ring_col, txt_col, border_col = colors.get(st, colors["working"])
+                            anim["state"] = st
+                            ring_col, txt_col, border_col, _, _ = colors.get(st, colors["working"])
                             canvas.itemconfig(glow, outline=ring_col)
+                            canvas.itemconfig(inner_bg, fill="#091E18" if st == "scanning" else "#111622")
                             canvas.itemconfig(pill_bg, outline=border_col)
                             canvas.itemconfig(status_txt, text=msg or "Hazır", fill=txt_col)
+                        elif item[0] == "scan_fx":
+                            _, active, boxes, s_title = item
+                            anim["scan_active"] = bool(active)
+                            anim["scan_boxes"] = boxes
+                            anim["scan_title"] = s_title
+                            if anim["scan_active"]:
+                                scan_win.deiconify()
+                                scan_win.lift()
+                                root.lift()
+                            else:
+                                scan_canvas.delete("all")
+                                scan_win.withdraw()
                 except queue.Empty:
                     pass
-                root.after(80, poll)
 
-            root.after(80, poll)
+                # Rotate pixel-dotted globe every frame
+                anim["tick"] += 1
+                anim["angle"] = (anim["angle"] + (0.20 if anim["state"] == "scanning" else 0.11)) % (2.0 * math.pi)
+                _, _, _, front_col, mid_col = colors.get(anim["state"], colors["working"])
+                ang = anim["angle"]
+                tilt = 0.28
+                cos_t = math.cos(tilt)
+                sin_t = math.sin(tilt)
+                rad = r - 3
+
+                for idx, (lat, lon, is_eq) in enumerate(globe_lat_lon):
+                    x3 = math.cos(lat) * math.sin(lon + ang)
+                    y3_raw = math.sin(lat)
+                    z3_raw = math.cos(lat) * math.cos(lon + ang)
+                    y3 = y3_raw * cos_t - z3_raw * sin_t
+                    z3 = y3_raw * sin_t + z3_raw * cos_t
+                    dot_id = globe_dots[idx]
+                    if z3 < -0.15:
+                        canvas.itemconfig(dot_id, state="hidden")
+                        continue
+                    px = cx + int(round(x3 * rad))
+                    py = cy - int(round(y3 * rad))
+                    sz = 2 if z3 > 0.35 or is_eq else 1
+                    col = front_col if z3 > 0.32 else mid_col
+                    canvas.itemconfig(dot_id, state="normal", fill=col)
+                    canvas.coords(dot_id, px - sz, py - sz, px + sz, py + sz)
+
+                if anim["scan_active"]:
+                    redraw_scan_overlay()
+
+                root.after(65, poll)
+
+            root.after(65, poll)
             root.mainloop()
         except Exception as exc:
             print("Masaüstü göstergesi başlatılamadı:", exc)
 
 
 OVERLAY = HelyumeOverlay()
+SPEECH_QUEUE = queue.Queue()
 
 
-def speak_turkish_async(text: str, audio_b64: str = ""):
-    def _runner():
-        if IS_WINDOWS and HAS_WINSOUND and audio_b64:
-            try:
-                wav_bytes = base64.b64decode(audio_b64)
-                winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
-                return
-            except Exception as exc:
-                print("WAV ses çalma hatası:", exc)
+def _speech_worker():
+    while True:
+        text, audio_b64 = SPEECH_QUEUE.get()
+        try:
+            if IS_WINDOWS and HAS_WINSOUND and audio_b64:
+                try:
+                    wav_bytes = base64.b64decode(audio_b64)
+                    winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+                    continue
+                except Exception as exc:
+                    print("WAV ses çalma hatası:", exc)
 
-        if IS_WINDOWS:
-            safe_txt = (text or "Bitti Efendim!").replace("'", " ")
-            ps_cmd = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                "$s.Rate = 0; "
-                f"$s.Speak('{safe_txt}');"
-            )
-            try:
-                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", ps_cmd],
-                    timeout=8,
-                    creationflags=creation_flags,
-                    check=False,
+            if IS_WINDOWS:
+                safe_txt = (text or "Bitti Efendim!").replace("'", " ")
+                ps_cmd = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    "$s.Rate = 1; "
+                    f"$s.Speak('{safe_txt}');"
                 )
-                return
-            except Exception:
-                pass
-        if IS_WINDOWS and HAS_WINSOUND:
-            try:
-                winsound.MessageBeep(winsound.MB_OK)
-            except Exception:
-                pass
+                try:
+                    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    subprocess.run(
+                        ["powershell", "-NoProfile", "-Command", ps_cmd],
+                        timeout=8,
+                        creationflags=creation_flags,
+                        check=False,
+                    )
+                    continue
+                except Exception:
+                    pass
+            if IS_WINDOWS and HAS_WINSOUND:
+                try:
+                    winsound.MessageBeep(winsound.MB_OK)
+                except Exception:
+                    pass
+        finally:
+            SPEECH_QUEUE.task_done()
 
-    threading.Thread(target=_runner, daemon=True).start()
+
+threading.Thread(target=_speech_worker, daemon=True).start()
+
+
+def speak_turkish_async(text: str, audio_b64: str = "", interrupt: bool = False):
+    clean = (text or "Bitti Efendim!").strip()[:140]
+    if interrupt:
+        while not SPEECH_QUEUE.empty():
+            try:
+                SPEECH_QUEUE.get_nowait()
+                SPEECH_QUEUE.task_done()
+            except Exception:
+                break
+    elif SPEECH_QUEUE.qsize() >= 2:
+        try:
+            SPEECH_QUEUE.get_nowait()
+            SPEECH_QUEUE.task_done()
+        except Exception:
+            pass
+    SPEECH_QUEUE.put((clean, audio_b64 or ""))
 
 
 def _send_unicode_segment_win32(segment: str):
@@ -755,6 +1183,42 @@ def compute_screen_diff_pct(img: Image.Image) -> float:
     return round((changed_px / max(1, total_px)) * 100.0, 2)
 
 
+def get_open_windows_win32() -> list:
+    if not IS_WINDOWS:
+        return []
+    titles = []
+    seen = set()
+    try:
+        user32 = ctypes.windll.user32
+        enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0 or length > 160:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip()
+                if (
+                    title
+                    and title not in ("Program Manager", "Settings", "Windows Input Experience")
+                    and title not in seen
+                ):
+                    seen.add(title)
+                    titles.append(title[:80])
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc_type(_cb), 0)
+    except Exception:
+        pass
+    return titles[:20]
+
+
 def capture_screen_sync():
     with mss.mss() as sct:
         monitor = sct.monitors[1]
@@ -769,6 +1233,7 @@ def capture_screen_sync():
             cursor_nx, cursor_ny = 500, 500
 
         diff_pct = compute_screen_diff_pct(full_img)
+        open_windows = get_open_windows_win32()
 
         # Clean preview frame for web UI
         preview_img = full_img.copy()
@@ -792,6 +1257,7 @@ def capture_screen_sync():
             "cursorX": cursor_nx,
             "cursorY": cursor_ny,
             "screenDiffPct": diff_pct,
+            "openWindows": open_windows,
             "imageBase64": b64_preview,
             "aiImageBase64": b64_ai,
         }
@@ -957,11 +1423,18 @@ async def handler(ws, _path=None):
                 await ws.send(json.dumps({"type": "delay_updated", "seconds": RESUME_DELAY_SEC}))
             elif mtype == "status":
                 OVERLAY.set_status(str(msg.get("text", "")), str(msg.get("state", "working")))
+            elif mtype == "scan_fx":
+                active = bool(msg.get("active", False))
+                boxes = msg.get("boxes") if isinstance(msg.get("boxes"), list) else []
+                s_title = str(msg.get("title", ""))
+                OVERLAY.set_scan_fx(active, boxes, s_title)
             elif mtype == "speak":
                 txt = str(msg.get("text", "Bitti Efendim!"))
                 audio_b64 = str(msg.get("audioBase64", ""))
-                OVERLAY.set_status(txt, "done")
-                speak_turkish_async(txt, audio_b64)
+                st = str(msg.get("state", "done"))
+                interrupt = bool(msg.get("interrupt", False))
+                OVERLAY.set_status(txt, st)
+                speak_turkish_async(txt, audio_b64, interrupt=interrupt)
             elif mtype == "capture":
                 shot = await loop.run_in_executor(EXECUTOR, capture_screen_sync)
                 await ws.send(json.dumps(shot))
@@ -972,6 +1445,7 @@ async def handler(ws, _path=None):
     finally:
         if monitor_task:
             monitor_task.cancel()
+        OVERLAY.set_scan_fx(False, [], "")
         OVERLAY.set_status("Bağlantı kapatıldı", "idle")
 
 
@@ -985,7 +1459,7 @@ async def main():
     print(f"RJ-Helyume Ana PC Köprüsü v{AGENT_VERSION} Hazır!")
     print(f"Adres : ws://{HOST}:{PORT}")
     print(f"Kod   : {PAIRING_TOKEN}")
-    print(f"Klavye: Türkçe Q (Win32 UTF-16 Unicode) · Helyume Yuvarlak HUD Açık")
+    print(f"Klavye: Türkçe Q (Win32 UTF-16) · Dönen Pikselli Dünya HUD + Tarama FX")
     print("=" * 60)
     async with websockets.serve(handler, HOST, PORT, max_size=12 * 1024 * 1024):
         await asyncio.Future()

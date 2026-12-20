@@ -8,9 +8,10 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { formatFileSize } from '../lib/media';
-import type { HelyumeModelId } from '../lib/models';
+import type { HelyumeModelId, ThinkingPreset } from '../lib/models';
 import type { ChatAttachment } from '../lib/storage';
 import { ComposerModelSelector } from './ModelSelector';
+import { ThinkingPresetSelector } from './ThinkingPresetSelector';
 
 interface ComposerProps {
   value: string;
@@ -20,6 +21,8 @@ interface ComposerProps {
   isStreaming: boolean;
   selectedModel: HelyumeModelId;
   onSelectModel: (modelId: HelyumeModelId) => void;
+  thinkingPreset: ThinkingPreset;
+  onChangeThinkingPreset: (preset: ThinkingPreset) => void;
   isAuthenticated: boolean;
   onRequireAuth: () => void;
   attachments: ChatAttachment[];
@@ -38,6 +41,8 @@ export function Composer({
   isStreaming,
   selectedModel,
   onSelectModel,
+  thinkingPreset,
+  onChangeThinkingPreset,
   isAuthenticated,
   onRequireAuth,
   attachments,
@@ -183,7 +188,7 @@ export function Composer({
             }}
           />
 
-          <div className="mt-2 flex items-center justify-between gap-2">
+          <div className="mt-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
               <button
                 type="button"
@@ -200,7 +205,7 @@ export function Composer({
                 Görsel veya video sürükleyip bırakabilirsin
               </span>
 
-              <div className="sm:hidden">
+              <div className="sm:hidden flex items-center gap-1.5">
                 <ComposerModelSelector
                   selectedModel={selectedModel}
                   onSelect={onSelectModel}
@@ -213,7 +218,7 @@ export function Composer({
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
               <button
                 type="button"
                 onClick={onOpenLiveAssistant}
@@ -249,6 +254,15 @@ export function Composer({
                   <ArrowUp className="w-4.5 h-4.5" aria-hidden="true" />
                 </button>
               )}
+            </div>
+
+            <div className="w-full sm:hidden pt-0.5">
+              <ThinkingPresetSelector
+                value={thinkingPreset}
+                onChange={onChangeThinkingPreset}
+                disabled={isStreaming}
+                compact
+              />
             </div>
           </div>
         </div>

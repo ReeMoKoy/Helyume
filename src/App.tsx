@@ -22,15 +22,19 @@ import { MessageList } from './components/MessageList';
 import { ComposerModelSelector } from './components/ModelSelector';
 import { RemotePcControlView } from './components/RemotePcControlView';
 import { Sidebar, type AppSectionTab } from './components/Sidebar';
+import { ThinkingPresetSelector } from './components/ThinkingPresetSelector';
 import { TransitionLoader } from './components/TransitionLoader';
 import { prepareMediaAttachment } from './lib/media';
 import {
+  DEFAULT_THINKING_PRESET,
   GUEST_HELYUME_MODEL,
   PC_CONTROL_MODEL,
   isModelUnlockedForUser,
   isPcControlModel,
   resolveAccessibleHelyumeModel,
+  resolveThinkingPreset,
   type HelyumeModelId,
+  type ThinkingPreset,
 } from './lib/models';
 import {
   deleteCloudConversation,
@@ -116,6 +120,13 @@ export default function App() {
   const [loadingConvId, setLoadingConvId] = useState<string | null>(null);
 
   const [selectedModel, setSelectedModel] = useState<HelyumeModelId>(GUEST_HELYUME_MODEL);
+  const [thinkingPreset, setThinkingPreset] = useState<ThinkingPreset>(() => {
+    try {
+      return resolveThinkingPreset(window.localStorage.getItem('rj_helyume_thinking_preset_v1'));
+    } catch {
+      return DEFAULT_THINKING_PRESET;
+    }
+  });
   const [input, setInput] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
@@ -147,6 +158,14 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.add('dark');
   }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('rj_helyume_thinking_preset_v1', thinkingPreset);
+    } catch {
+      // Ignore storage error
+    }
+  }, [thinkingPreset]);
 
   useEffect(() => {
     const unsubscribe = subscribeAuthState((nextUser) => {
@@ -504,6 +523,7 @@ export default function App() {
         body: JSON.stringify({
           messages: historyTurns,
           model: modelToUse,
+          thinkingPreset,
         }),
         signal: controller.signal,
       });
@@ -913,7 +933,7 @@ export default function App() {
               </span>
             </button>
 
-            <div className="hidden sm:inline-flex">
+            <div className="hidden sm:inline-flex items-center gap-2">
               <ComposerModelSelector
                 selectedModel={effectiveSelectedModel}
                 onSelect={handleModelChange}
@@ -924,6 +944,14 @@ export default function App() {
                 direction="down"
                 variant="topbar"
               />
+              {activeTab !== 'pc-control' && (
+                <ThinkingPresetSelector
+                  value={thinkingPreset}
+                  onChange={setThinkingPreset}
+                  disabled={isStreaming}
+                  compact
+                />
+              )}
             </div>
 
             {activeTab === 'apps' ? (
@@ -1009,6 +1037,8 @@ export default function App() {
             isPcControlModel(effectiveSelectedModel) ? (
               <RemotePcControlView
                 initialCommand={pcControlInitialCommand}
+                thinkingPreset={thinkingPreset}
+                onChangeThinkingPreset={setThinkingPreset}
                 onBackToChat={() => {
                   setSelectedModel(GUEST_HELYUME_MODEL);
                   setActiveTab('chat');
@@ -1088,6 +1118,8 @@ export default function App() {
                 isStreaming={isStreaming}
                 selectedModel={effectiveSelectedModel}
                 onSelectModel={handleModelChange}
+                thinkingPreset={thinkingPreset}
+                onChangeThinkingPreset={setThinkingPreset}
                 isAuthenticated={Boolean(user)}
                 onRequireAuth={() => setAuthModalMode('login')}
                 attachments={pendingAttachments}
@@ -1152,6 +1184,8 @@ export default function App() {
             isStreaming={isStreaming}
             selectedModel={effectiveSelectedModel}
             onSelectModel={handleModelChange}
+            thinkingPreset={thinkingPreset}
+            onChangeThinkingPreset={setThinkingPreset}
             isAuthenticated={Boolean(user)}
             onRequireAuth={() => setAuthModalMode('login')}
             attachments={pendingAttachments}

@@ -11,30 +11,47 @@ import {
   Monitor,
   Pause,
   Play,
+  Radar,
   RefreshCw,
   ShieldCheck,
   Square,
+  Trash2,
   Unplug,
   Volume2,
+  VolumeX,
 } from 'lucide-react';
+import {
+  DEFAULT_THINKING_PRESET,
+  resolveThinkingPreset,
+  type ThinkingPreset,
+} from '../lib/models';
 import {
   DEFAULT_AGENT_WS_URL,
   DEFAULT_OWNER_RESUME_DELAY_SEC,
   DEFAULT_STEP_LIMIT,
   DELAY_OPTIONS,
   DESKTOP_AGENT_VERSION,
+  PC_SCAN_STORAGE_KEY,
   generateDesktopAgentPythonScript,
   isSafeLocalAgentUrl,
+  mergeScanDetectionsIntoProfile,
+  sanitizeDesktopAction,
   sanitizeDesktopActions,
+  sanitizePcScanDetections,
   type DesktopAction,
   type DesktopAgentLogEntry,
   type PcControlMode,
-  type PcEngineMode,
+  type PcScanDetection,
+  type PcScanProfile,
 } from '../lib/pcControl';
+import { PixelGlobeIcon } from './PixelGlobeIcon';
+import { ThinkingPresetSelector } from './ThinkingPresetSelector';
 
 interface RemotePcControlViewProps {
   onBackToChat: () => void;
   initialCommand?: string;
+  thinkingPreset?: ThinkingPreset;
+  onChangeThinkingPreset?: (preset: ThinkingPreset) => void;
 }
 
 const INSTALL_CMD = 'pip install websockets pyautogui pynput mss pillow';
@@ -44,8 +61,28 @@ const QUICK_COMMANDS = [
   "PowerPoint'te 4 slaytlık 'Yapay Zeka Geleceği' sunumu hazırla",
   'Chrome’u aç ve youtube.com adresine git',
   'Not Defteri aç ve günlük yapılacaklar listesi yaz',
-  "Aktif pencereyi küçültüp BlueStacks'e geç",
+  "Hay Day'de fırından kurabiye üret",
 ] as const;
+
+function loadSavedScanProfile(): PcScanProfile | null {
+  try {
+    const raw = window.localStorage.getItem(PC_SCAN_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PcScanProfile;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      scannedAt: Number(parsed.scannedAt) || Date.now(),
+      screenWidth: Number(parsed.screenWidth) || 1920,
+      screenHeight: Number(parsed.screenHeight) || 1080,
+      openWindows: Array.isArray(parsed.openWindows) ? parsed.openWindows : [],
+      ...(typeof parsed.gameName === 'string' && parsed.gameName ? { gameName: parsed.gameName } : {}),
+      apps: Array.isArray(parsed.apps) ? parsed.apps : [],
+      gameStations: Array.isArray(parsed.gameStations) ? parsed.gameStations : [],
+    };
+  } catch {
+    return null;
+  }
+}
 
 function nowTimeLabel(): string {
   try {
@@ -78,11 +115,31 @@ function downloadTextFile(filename: string, content: string) {
 export function RemotePcControlView({
   onBackToChat,
   initialCommand,
+  thinkingPreset: controlledPreset,
+  onChangeThinkingPreset,
 }: RemotePcControlViewProps) {
   const [wsUrl, setWsUrl] = useState(DEFAULT_AGENT_WS_URL);
   const [pairingToken, setPairingToken] = useState('');
   const [resumeDelaySec, setResumeDelaySec] = useState<number>(DEFAULT_OWNER_RESUME_DELAY_SEC);
-  const [engineMode, setEngineMode] = useState<PcEngineMode>('smart');
+  const [localPreset, setLocalPreset] = useState<ThinkingPreset>(DEFAULT_THINKING_PRESET);
+  const activePreset = resolveThinkingPreset(controlledPreset ?? localPreset);
+  const handlePresetChange = (next: ThinkingPreset) => {
+    setLocalPreset(next);
+    onChangeThinkingPreset?.(next);
+  };
+
+  const [voiceNarration, setVoiceNarration] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('rj_helyume_pc_voice_v1');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [scanProfile, setScanProfile] = useState<PcScanProfile | null>(() => loadSavedScanProfile());
+  const [scanBoxes, setScanBoxes] = useState<PcScanDetection[]>([]);
+  const [isScanning, setIsScanning] = useState(false);
+
   const [mode, setMode] = useState<PcControlMode>('disconnected');
   const [connecting, setConnecting] = useState(false);
   const [agentVersion, setAgentVersion] = useState<string | null>(null);
@@ -119,13 +176,18 @@ export function RemotePcControlView({
   const ownerOverrideRef = useRef(false);
   const pausedRef = useRef(false);
   const resumeDelayRef = useRef(resumeDelaySec);
-  const engineModeRef = useRef(engineMode);
+  const presetRef = useRef(activePreset);
+  const voiceNarrationRef = useRef(voiceNarration);
+  const scanProfileRef = useRef(scanProfile);
+  const lastSpokenAtRef = useRef(0);
+  const lastSpokenTextRef = useRef('');
   const screenSizeRef = useRef(screenSize);
   const captureResolverRef = useRef<
     | ((frame: {
         imageBase64: string;
         aiImageBase64?: string;
         screenDiffPct?: number;
+        openWindows?: string[];
         width: number;
         height: number;
         cursorX?: number;
@@ -145,8 +207,30 @@ export function RemotePcControlView({
   }, [resumeDelaySec]);
 
   useEffect(() => {
-    engineModeRef.current = engineMode;
-  }, [engineMode]);
+    presetRef.current = activePreset;
+  }, [activePreset]);
+
+  useEffect(() => {
+    voiceNarrationRef.current = voiceNarration;
+    try {
+      window.localStorage.setItem('rj_helyume_pc_voice_v1', voiceNarration ? '1' : '0');
+    } catch {
+      // Ignore storage error
+    }
+  }, [voiceNarration]);
+
+  useEffect(() => {
+    scanProfileRef.current = scanProfile;
+    try {
+      if (scanProfile) {
+        window.localStorage.setItem(PC_SCAN_STORAGE_KEY, JSON.stringify(scanProfile));
+      } else {
+        window.localStorage.removeItem(PC_SCAN_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage error
+    }
+  }, [scanProfile]);
 
   useEffect(() => {
     screenSizeRef.current = screenSize;
@@ -193,6 +277,8 @@ export function RemotePcControlView({
     ownerOverrideRef.current = false;
     setOwnerOverrideRemaining(0);
     setRunStatus('idle');
+    setIsScanning(false);
+    setScanBoxes([]);
     setConnecting(false);
     setMode('disconnected');
     setAgentVersion(null);
@@ -209,6 +295,7 @@ export function RemotePcControlView({
     }
     if (wsRef.current) {
       try {
+        wsRef.current.send(JSON.stringify({ type: 'scan_fx', active: false, boxes: [], title: '' }));
         wsRef.current.close();
       } catch {
         // Ignore close error
@@ -239,6 +326,7 @@ export function RemotePcControlView({
       imageBase64: string;
       aiImageBase64?: string;
       screenDiffPct?: number;
+      openWindows?: string[];
       width: number;
       height: number;
       cursorX?: number;
@@ -343,6 +431,7 @@ export function RemotePcControlView({
             imageBase64?: string;
             aiImageBase64?: string;
             screenDiffPct?: number;
+            openWindows?: string[];
             width?: number;
             height?: number;
             cursorX?: number;
@@ -358,7 +447,7 @@ export function RemotePcControlView({
             appendLog({
               kind: 'info',
               title: 'Ana PC bağlandı',
-              detail: `Köprü v${msg.version || DESKTOP_AGENT_VERSION} · Türkçe Q Win32 Unicode aktif`,
+              detail: `Köprü v${msg.version || DESKTOP_AGENT_VERSION} · Pikselli Dünya HUD + Türkçe Q aktif`,
             });
             void captureMainPcScreen().catch(() => {});
             return;
@@ -399,6 +488,9 @@ export function RemotePcControlView({
               aiImageBase64: typeof msg.aiImageBase64 === 'string' ? msg.aiImageBase64 : undefined,
               screenDiffPct:
                 typeof msg.screenDiffPct === 'number' ? msg.screenDiffPct : undefined,
+              openWindows: Array.isArray(msg.openWindows)
+                ? msg.openWindows.filter((win): win is string => typeof win === 'string')
+                : undefined,
               width: w,
               height: h,
               cursorX: typeof msg.cursorX === 'number' ? msg.cursorX : undefined,
@@ -449,12 +541,35 @@ export function RemotePcControlView({
     }
   }, [appendLog, captureMainPcScreen, pairingToken, wsUrl]);
 
+  const sendScanFx = useCallback(
+    (active: boolean, boxes: PcScanDetection[] = [], title = '') => {
+      setScanBoxes(active ? boxes : []);
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'scan_fx',
+              active,
+              boxes,
+              title,
+            })
+          );
+        } catch {
+          // Ignore scan_fx error
+        }
+      }
+    },
+    []
+  );
+
   const stopMission = useCallback(() => {
     runTokenRef.current += 1;
     pausedRef.current = false;
+    setIsScanning(false);
+    sendScanFx(false, [], '');
     setLastPointer(null);
     setRunStatus((prev) => (prev === 'done' ? 'done' : 'idle'));
-  }, []);
+  }, [sendScanFx]);
 
   const waitIfPausedOrOwner = useCallback(async (token: number): Promise<boolean> => {
     while (runTokenRef.current === token) {
@@ -467,7 +582,10 @@ export function RemotePcControlView({
   }, []);
 
   const sendAgentStatus = useCallback(
-    (text: string, state: 'idle' | 'working' | 'paused' | 'done' | 'error' = 'working') => {
+    (
+      text: string,
+      state: 'idle' | 'working' | 'scanning' | 'paused' | 'done' | 'error' = 'working'
+    ) => {
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         try {
           wsRef.current.send(JSON.stringify({ type: 'status', text, state }));
@@ -482,7 +600,8 @@ export function RemotePcControlView({
   const speakPhraseOnPc = useCallback(
     async (
       phrase: string,
-      statusState: 'idle' | 'working' | 'paused' | 'done' | 'error' = 'done'
+      statusState: 'idle' | 'working' | 'scanning' | 'paused' | 'done' | 'error' = 'done',
+      interrupt = false
     ) => {
       sendAgentStatus(phrase, statusState);
 
@@ -504,7 +623,15 @@ export function RemotePcControlView({
 
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         try {
-          wsRef.current.send(JSON.stringify({ type: 'speak', text: phrase, audioBase64 }));
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'speak',
+              text: phrase,
+              audioBase64,
+              state: statusState,
+              interrupt,
+            })
+          );
           return;
         } catch {
           // Fallback to browser audio below
@@ -536,15 +663,42 @@ export function RemotePcControlView({
     [sendAgentStatus]
   );
 
+  const speakNarrationThrottled = useCallback(
+    (
+      phrase: string,
+      statusState: 'working' | 'scanning' | 'done' = 'working',
+      force = false
+    ) => {
+      const clean = phrase.trim().slice(0, 120);
+      if (!clean) return;
+      if (!voiceNarrationRef.current) {
+        sendAgentStatus(clean, statusState);
+        return;
+      }
+      const now = Date.now();
+      if (
+        !force &&
+        (clean === lastSpokenTextRef.current || now - lastSpokenAtRef.current < 2100)
+      ) {
+        sendAgentStatus(clean, statusState);
+        return;
+      }
+      lastSpokenTextRef.current = clean;
+      lastSpokenAtRef.current = now;
+      void speakPhraseOnPc(clean, statusState, force);
+    },
+    [sendAgentStatus, speakPhraseOnPc]
+  );
+
   const announceDoneVoice = useCallback(async () => {
-    await speakPhraseOnPc('Bitti Efendim!', 'done');
+    await speakPhraseOnPc('Bitti Efendim!', 'done', true);
   }, [speakPhraseOnPc]);
 
   const testVoiceFeedback = useCallback(async () => {
     if (testingVoice) return;
     setTestingVoice(true);
     try {
-      await speakPhraseOnPc('Hazırım Efendim!', 'idle');
+      await speakPhraseOnPc('Hazırım Efendim!', 'idle', true);
       appendLog({
         kind: 'info',
         title: 'Sesli yanıt test edildi',
@@ -554,6 +708,194 @@ export function RemotePcControlView({
       window.setTimeout(() => setTestingVoice(false), 1200);
     }
   }, [appendLog, speakPhraseOnPc, testingVoice]);
+
+  const startPcScan = useCallback(async () => {
+    if (mode !== 'connected' || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setConnectionError('Tarama başlatmak için önce Ana PC köprüsüne bağlanın.');
+      return;
+    }
+
+    setConnectionError(null);
+    setRunStatus('running');
+    setIsScanning(true);
+    pausedRef.current = false;
+    setStepCount(0);
+    setUnderstoodGoal('PC ve açık uygulamalar derin taranıyor (Pikselli Yeşil Tarama + Oyun İnceleme)');
+    setScratchpadNote(null);
+    setLogs([]);
+    setMobilePane('screen');
+
+    const token = ++runTokenRef.current;
+    const inspectedLabels: string[] = [];
+    let workingProfile: PcScanProfile | null = scanProfileRef.current;
+
+    appendLog({
+      kind: 'scan',
+      title: 'Derin PC & Oyun Taraması başlatıldı',
+      detail: 'Ekran yeşil tarama moduna geçti — açık uygulamalar ve oyun yapıları kaydediliyor.',
+    });
+    sendScanFx(true, [], 'HELYUME DERİN TARAMA · BAŞLATILDI');
+    speakNarrationThrottled('Bilgisayar ve açık uygulamalar taranıyor Efendim', 'scanning', true);
+
+    try {
+      for (let turn = 1; turn <= 10; turn += 1) {
+        const canContinue = await waitIfPausedOrOwner(token);
+        if (!canContinue || runTokenRef.current !== token) return;
+
+        setStepCount(turn);
+        const shot = await captureMainPcScreen();
+        if (runTokenRef.current !== token) return;
+
+        const resp = await fetch('/api/pc-control/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            screenshotBase64: shot.imageBase64,
+            aiScreenshotBase64: shot.aiImageBase64 || shot.imageBase64,
+            screenWidth: shot.width,
+            screenHeight: shot.height,
+            openWindows: shot.openWindows ?? [],
+            scanProfile: workingProfile,
+            inspectedLabels,
+            turn,
+            thinkingPreset: presetRef.current,
+          }),
+        });
+
+        const rawBody = await resp.text();
+        type ScanResponsePayload = {
+          observation?: string;
+          speechText?: string;
+          gameName?: string;
+          detections?: unknown;
+          inspectedStationLabel?: string;
+          nextAction?: unknown;
+          done?: boolean;
+          engine?: string;
+          latencyMs?: number;
+          error?: string;
+        };
+        let data: ScanResponsePayload | null = null;
+        try {
+          data = JSON.parse(rawBody) as ScanResponsePayload;
+        } catch {
+          data = null;
+        }
+
+        if (!resp.ok || !data) {
+          throw new Error(data?.error || `Tarama hatası (${resp.status})`);
+        }
+
+        if (runTokenRef.current !== token) return;
+
+        const detections = sanitizePcScanDetections(data.detections);
+        if (data.inspectedStationLabel && !inspectedLabels.includes(data.inspectedStationLabel)) {
+          inspectedLabels.push(data.inspectedStationLabel);
+        }
+        for (const d of detections) {
+          if (d.inspected && !inspectedLabels.includes(d.label)) {
+            inspectedLabels.push(d.label);
+          }
+        }
+
+        workingProfile = mergeScanDetectionsIntoProfile(workingProfile, {
+          screenWidth: shot.width,
+          screenHeight: shot.height,
+          openWindows: shot.openWindows ?? [],
+          gameName: data.gameName,
+          detections,
+        });
+        setScanProfile(workingProfile);
+
+        const overlayBoxes = [
+          ...workingProfile.apps,
+          ...workingProfile.gameStations,
+        ].slice(0, 20);
+
+        sendScanFx(
+          true,
+          overlayBoxes,
+          data.gameName
+            ? `TARANIYOR · ${data.gameName.toUpperCase()} (${overlayBoxes.length} ÖĞE)`
+            : `TARANIYOR · ${overlayBoxes.length} UYGULAMA BULUNDU`
+        );
+
+        appendLog({
+          kind: 'scan',
+          title: data.observation || 'Tarama karesi işlendi',
+          detail:
+            detections.length > 0
+              ? detections
+                  .map((d) =>
+                    d.items && d.items.length > 0
+                      ? `${d.label} (${d.items.join(', ')})`
+                      : d.label
+                  )
+                  .join(' · ')
+              : data.speechText,
+          meta: `${data.engine ?? 'gemini'} · ${data.latencyMs ?? 0} ms`,
+        });
+
+        if (data.speechText) {
+          speakNarrationThrottled(data.speechText, 'scanning', turn === 1 || Boolean(data.inspectedStationLabel));
+        }
+
+        if (data.done || !data.nextAction) {
+          await sleep(1100);
+          if (runTokenRef.current !== token) return;
+          setIsScanning(false);
+          sendScanFx(false, [], '');
+          setLastPointer(null);
+          setRunStatus('done');
+          appendLog({
+            kind: 'done',
+            title: 'Tarama tamamlandı Efendim!',
+            detail: `${workingProfile.apps.length} uygulama ve ${workingProfile.gameStations.length} oyun birimi hafızaya kaydedildi.`,
+          });
+          await speakPhraseOnPc('Tarama tamamlandı Efendim!', 'done', true);
+          return;
+        }
+
+        const nextAct = sanitizeDesktopAction(data.nextAction);
+        if (typeof nextAct.x === 'number' && typeof nextAct.y === 'number') {
+          setLastPointer({ x: nextAct.x, y: nextAct.y, label: nextAct.reason });
+        }
+        await executeMainPcAction(nextAct);
+        await sleep(550);
+      }
+
+      if (runTokenRef.current === token) {
+        setIsScanning(false);
+        sendScanFx(false, [], '');
+        setLastPointer(null);
+        setRunStatus('done');
+        await speakPhraseOnPc('Tarama tamamlandı Efendim!', 'done', true);
+      }
+    } catch (err) {
+      if (runTokenRef.current !== token) return;
+      setIsScanning(false);
+      sendScanFx(false, [], '');
+      setLastPointer(null);
+      setRunStatus('error');
+      const msg = err instanceof Error ? err.message : 'Tarama sırasında hata oluştu.';
+      sendAgentStatus('Tarama hatası', 'error');
+      appendLog({
+        kind: 'error',
+        title: 'Tarama durduruldu',
+        detail: msg,
+      });
+    }
+  }, [
+    appendLog,
+    captureMainPcScreen,
+    executeMainPcAction,
+    mode,
+    sendAgentStatus,
+    sendScanFx,
+    speakNarrationThrottled,
+    speakPhraseOnPc,
+    waitIfPausedOrOwner,
+  ]);
 
   const startMission = useCallback(
     async (overrideInstruction?: string) => {
@@ -569,6 +911,8 @@ export function RemotePcControlView({
 
       if (overrideInstruction) setCommandInput(overrideInstruction);
       setConnectionError(null);
+      setIsScanning(false);
+      sendScanFx(false, [], '');
       setRunStatus('running');
       pausedRef.current = false;
       setStepCount(0);
@@ -590,7 +934,7 @@ export function RemotePcControlView({
         title: 'Görev başlatıldı',
         detail: instruction,
       });
-      sendAgentStatus('Ekran inceleniyor...', 'working');
+      speakNarrationThrottled('Hemen başlıyorum Efendim', 'working', true);
 
       try {
         for (let turn = 1; turn <= DEFAULT_STEP_LIMIT; turn += 1) {
@@ -637,12 +981,14 @@ export function RemotePcControlView({
                   cursorX: shot.cursorX,
                   cursorY: shot.cursorY,
                   screenDiffPct: shot.screenDiffPct,
+                  openWindows: shot.openWindows,
+                  scanProfile: scanProfileRef.current,
                   executedSteps: executedActionsCount,
                   verifyCompletion: verifyNextTurn,
                   stuckHint,
                   scratchpad,
                   history: history.slice(-18),
-                  engineMode: engineModeRef.current,
+                  thinkingPreset: presetRef.current,
                 }),
               });
 
@@ -694,7 +1040,7 @@ export function RemotePcControlView({
               meta: `${data.engine ?? 'gemini'} · ${data.latencyMs ?? 0} ms`,
             });
             if (data.thought) {
-              sendAgentStatus(data.thought, 'working');
+              speakNarrationThrottled(data.thought, 'working');
             }
           }
 
@@ -720,7 +1066,6 @@ export function RemotePcControlView({
             maxSteps: 2,
           });
 
-          // Confirmed final completion ONLY after fresh-screen verifyNextTurn pass
           if (actions.length === 1 && actions[0].type === 'done' && verifyNextTurn) {
             setLastPointer(null);
             setRunStatus('done');
@@ -733,7 +1078,6 @@ export function RemotePcControlView({
             return;
           }
 
-          // Reset verification flag if agent returned continuation actions
           verifyNextTurn = false;
 
           for (const action of actions) {
@@ -821,6 +1165,8 @@ export function RemotePcControlView({
       executeMainPcAction,
       mode,
       sendAgentStatus,
+      sendScanFx,
+      speakNarrationThrottled,
       waitIfPausedOrOwner,
     ]
   );
@@ -882,6 +1228,7 @@ export function RemotePcControlView({
           </button>
 
           <div className="flex items-center gap-2.5">
+            <PixelGlobeIcon size={24} scanning={isScanning} active={isRunning} />
             <h1 className="font-display text-sm font-semibold tracking-tight text-white whitespace-nowrap">
               Ana PC Kontrolü
             </h1>
@@ -905,34 +1252,56 @@ export function RemotePcControlView({
           </div>
         </div>
 
-        {/* Engine, Owner Yield, Step Budget */}
+        {/* Presets (Default / Plan / Max), Scan (Tara), Voice Narration, Owner Yield */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#18191D] p-0.5">
-            <button
-              type="button"
-              onClick={() => setEngineMode('smart')}
-              className={`rounded-lg px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                engineMode === 'smart'
-                  ? 'bg-[#A8C7FA] text-[#111214]'
-                  : 'text-[#B8BCC4] hover:text-white'
-              }`}
-            >
-              Derin · Hydrogen
-            </button>
-            <button
-              type="button"
-              onClick={() => setEngineMode('fast')}
-              className={`rounded-lg px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                engineMode === 'fast'
-                  ? 'bg-[#A8C7FA] text-[#111214]'
-                  : 'text-[#B8BCC4] hover:text-white'
-              }`}
-            >
-              Hızlı · Helium
-            </button>
-          </div>
+          <ThinkingPresetSelector
+            value={activePreset}
+            onChange={handlePresetChange}
+            disabled={isRunning}
+            compact
+          />
 
-          <div className="hidden items-center gap-1 rounded-xl border border-white/[0.08] bg-[#18191D] px-2.5 py-1 text-xs text-[#B8BCC4] md:inline-flex">
+          <button
+            type="button"
+            onClick={() => {
+              if (isScanning) {
+                stopMission();
+              } else {
+                void startPcScan();
+              }
+            }}
+            disabled={mode !== 'connected' && !isScanning}
+            title={
+              mode === 'connected'
+                ? 'Tüm PC’yi ve açık uygulamaları / oyunları yeşil tarama efektiyle tara'
+                : 'Önce Ana PC köprüsüne bağlan'
+            }
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
+              isScanning
+                ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 animate-pulse'
+                : 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300 hover:bg-emerald-500/22'
+            }`}
+          >
+            <Radar className={`h-3.5 w-3.5 ${isScanning ? 'animate-spin' : ''}`} />
+            <span>{isScanning ? 'Taranıyor...' : 'Tara'}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={voiceNarration}
+            onClick={() => setVoiceNarration((v) => !v)}
+            title="Helyume yaptığı işlemleri seslice anlatsın"
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              voiceNarration
+                ? 'border-[#A8C7FA]/35 bg-[#A8C7FA]/12 text-[#A8C7FA]'
+                : 'border-white/[0.08] bg-[#18191D] text-[#868A94] hover:text-white'
+            }`}
+          >
+            {voiceNarration ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            <span className="hidden sm:inline">Sesli Anlatım</span>
+          </button>
+
+          <div className="hidden items-center gap-1 rounded-xl border border-white/[0.08] bg-[#18191D] px-2.5 py-1 text-xs text-[#B8BCC4] xl:inline-flex">
             <Hand className="h-3.5 w-3.5 text-[#A8C7FA]" />
             <span className="whitespace-nowrap">Bırakma:</span>
             {DELAY_OPTIONS.map((sec) => (
@@ -1231,12 +1600,45 @@ export function RemotePcControlView({
                 )}
 
                 {screenshotBase64 ? (
-                  <div className="relative max-h-full max-w-full overflow-hidden rounded-lg border border-white/[0.08]">
+                  <div
+                    className={`relative max-h-full max-w-full overflow-hidden rounded-lg border ${
+                      isScanning
+                        ? 'border-emerald-400 ring-2 ring-emerald-400/50 shadow-[0_0_28px_rgba(16,185,129,0.28)]'
+                        : 'border-white/[0.08]'
+                    }`}
+                  >
                     <img
                       src={`data:image/jpeg;base64,${screenshotBase64}`}
                       alt="Ana bilgisayar canlı ekran görüntüsü"
                       className="block max-h-[72vh] w-auto object-contain"
                     />
+
+                    {/* Green pulsing scan grid & pixelated detection labels in Web monitor */}
+                    {isScanning && (
+                      <div className="pointer-events-none absolute inset-0 border-2 border-emerald-400/80 bg-emerald-500/[0.06] animate-pulse">
+                        {scanBoxes.map((box) => {
+                          const left = `${box.x1 / 10}%`;
+                          const top = `${box.y1 / 10}%`;
+                          const width = `${Math.max(2.4, (box.x2 - box.x1) / 10)}%`;
+                          const height = `${Math.max(2.4, (box.y2 - box.y1) / 10)}%`;
+                          const itemsText =
+                            box.items && box.items.length > 0 ? ` · ${box.items.slice(0, 3).join(', ')}` : '';
+                          return (
+                            <div
+                              key={box.id}
+                              style={{ left, top, width, height }}
+                              className="absolute border-2 border-emerald-400 bg-emerald-500/15"
+                            >
+                              <div className="absolute -top-5 left-0 whitespace-nowrap rounded bg-[#052E22]/95 border border-emerald-400/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-100 shadow">
+                                {box.label}
+                                {itemsText}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
                     {lastPointer && isRunning && (
                       <div
                         className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-300"
@@ -1265,13 +1667,85 @@ export function RemotePcControlView({
           )}
         </section>
 
-        {/* RIGHT CONSOLE: Understood Goal, Checklist, Log Stream, Command Input */}
+        {/* RIGHT CONSOLE: Scan Memory, Understood Goal, Log Stream, Command Input */}
         <aside
           className={`${
             mobilePane === 'console' ? 'flex' : 'hidden lg:flex'
           } min-h-0 flex-col border-l border-white/[0.08] bg-[#16171A]`}
         >
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+            {/* Persistent PC & Game Scan Memory Panel */}
+            <div className="rounded-xl border border-white/[0.08] bg-[#18191D] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                  <Radar className="h-3.5 w-3.5 shrink-0" />
+                  <span>Tarama Hafızası</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={mode !== 'connected' || isScanning || isRunning}
+                    onClick={() => void startPcScan()}
+                    className="rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/22 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {scanProfile ? 'Yeniden Tara' : 'Tara'}
+                  </button>
+                  {scanProfile && (
+                    <button
+                      type="button"
+                      onClick={() => setScanProfile(null)}
+                      aria-label="Tarama hafızasını temizle"
+                      title="Tarama hafızasını temizle"
+                      className="rounded-lg p-1 text-[#868A94] hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {scanProfile ? (
+                <div className="mt-2.5 space-y-2 text-[11.5px]">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#B8BCC4]">
+                    <span>{scanProfile.apps.length} uygulama</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{scanProfile.gameStations.length} oyun birimi</span>
+                    {scanProfile.gameName && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-medium text-emerald-300">{scanProfile.gameName}</span>
+                      </>
+                    )}
+                  </div>
+
+                  {scanProfile.gameStations.length > 0 && (
+                    <div className="space-y-1 border-t border-white/[0.06] pt-2">
+                      {scanProfile.gameStations.slice(0, 6).map((st) => (
+                        <div key={st.id} className="text-[11px] leading-snug text-[#EAECEF]">
+                          <span className="font-medium text-emerald-200">{st.label}</span>
+                          {st.items && st.items.length > 0 ? (
+                            <span className="text-[#9AA0A6]"> → {st.items.join(', ')}</span>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {scanProfile.apps.length > 0 && (
+                    <p className="truncate text-[11px] text-[#868A94]">
+                      Açık: {scanProfile.apps.map((a) => a.label).slice(0, 6).join(', ')}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="mt-1.5 text-[11.5px] leading-relaxed text-[#868A94]">
+                  İlk kullanımda <strong className="text-[#EAECEF]">Tara</strong> butonuna bas:
+                  Helyume açık uygulamaları ve oyun binalarını (ör. Fırın → Kurabiye) yeşil
+                  pikselli taramayla keşfedip hafızaya kaydeder.
+                </p>
+              )}
+            </div>
+
             {/* Active Autonomous Goal */}
             {understoodGoal ? (
               <div className="rounded-xl border border-white/[0.1] bg-[#18191D] p-3.5">
@@ -1292,8 +1766,8 @@ export function RemotePcControlView({
               <div className="rounded-xl border border-white/[0.08] bg-[#18191D] p-3.5">
                 <p className="text-xs font-semibold text-white">Hazır Komutlar</p>
                 <p className="mt-1 text-xs leading-relaxed text-[#868A94]">
-                  Yapay zeka nasıl yapacağını kendi belirler, fareyi gerçekçi biçimde ilerleterek
-                  işi tamamlar ve bitince sesli olarak &ldquo;Bitti Efendim!&rdquo; der.
+                  Helyume ekranında dönen pikselli dünya şeklinde görünür, yaptıklarını seslice
+                  söyler ve bitince &ldquo;Bitti Efendim!&rdquo; diye seslenir.
                 </p>
                 <div className="mt-3 space-y-1.5">
                   {QUICK_COMMANDS.map((cmd) => (
@@ -1327,11 +1801,13 @@ export function RemotePcControlView({
                             ? 'text-red-300'
                             : entry.kind === 'done'
                               ? 'text-emerald-300'
-                              : entry.kind === 'owner'
-                                ? 'text-amber-200'
-                                : entry.kind === 'verify'
-                                  ? 'text-[#A8C7FA]'
-                                  : 'text-white'
+                              : entry.kind === 'scan'
+                                ? 'text-emerald-300'
+                                : entry.kind === 'owner'
+                                  ? 'text-amber-200'
+                                  : entry.kind === 'verify'
+                                    ? 'text-[#A8C7FA]'
+                                    : 'text-white'
                         }`}
                       >
                         {entry.title}

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { LiveServerMessage } from '@google/genai';
-import { resolveHelyumeModel } from './src/lib/models.ts';
+import { resolveHelyumeModel, resolveThinkingPreset } from './src/lib/models.ts';
 import {
   formatFriendlyApiError,
   sanitizeChatTurns,
@@ -17,11 +17,16 @@ import {
   generateCommunityAiAnswer,
   generateConversationTitle,
   planNextDesktopActions,
+  planPcDeepScanStep,
   runHelyumeLiveTurn,
   runHelyumeResearchStream,
   synthesizeDesktopSpeechWav,
 } from './server/gemini.ts';
-import type { DesktopChecklistItem, PcEngineMode } from './src/lib/pcControl.ts';
+import type {
+  DesktopChecklistItem,
+  PcEngineMode,
+  PcScanProfile,
+} from './src/lib/pcControl.ts';
 import {
   createOtpChallenge,
   EmailProviderNotConfiguredError,
@@ -78,6 +83,9 @@ async function startServer() {
       scratchpad?: unknown;
       history?: unknown;
       engineMode?: unknown;
+      thinkingPreset?: unknown;
+      scanProfile?: unknown;
+      openWindows?: unknown;
     };
 
     const instruction = typeof body?.instruction === 'string' ? body.instruction.trim() : '';
@@ -86,6 +94,8 @@ async function startServer() {
     const aiScreenshotBase64 =
       typeof body?.aiScreenshotBase64 === 'string' ? body.aiScreenshotBase64.trim() : '';
     const engineMode: PcEngineMode = body?.engineMode === 'fast' ? 'fast' : 'smart';
+    const thinkingPreset =
+      body?.thinkingPreset !== undefined ? resolveThinkingPreset(body.thinkingPreset) : undefined;
 
     if (instruction.length < 2) {
       res
@@ -108,6 +118,13 @@ async function startServer() {
       const currentChecklist = Array.isArray(body.currentChecklist)
         ? (body.currentChecklist as DesktopChecklistItem[])
         : [];
+      const openWindows = Array.isArray(body.openWindows)
+        ? body.openWindows.filter((w): w is string => typeof w === 'string').slice(0, 20)
+        : [];
+      const scanProfile =
+        body.scanProfile && typeof body.scanProfile === 'object'
+          ? (body.scanProfile as PcScanProfile)
+          : null;
 
       const result = await planNextDesktopActions({
         instruction,
@@ -126,6 +143,9 @@ async function startServer() {
         scratchpad: typeof body.scratchpad === 'string' ? body.scratchpad : undefined,
         history,
         engineMode,
+        thinkingPreset,
+        scanProfile,
+        openWindows,
       });
 
       res.json({
@@ -141,6 +161,65 @@ async function startServer() {
         engine: result.engine,
         latencyMs: result.latencyMs,
       });
+    } catch (error) {
+      res.status(500).json({ error: formatFriendlyApiError(error) });
+    }
+  });
+
+  app.post('/api/pc-control/scan', async (req: Request, res: Response) => {
+    const body = req.body as {
+      screenshotBase64?: unknown;
+      aiScreenshotBase64?: unknown;
+      screenWidth?: unknown;
+      screenHeight?: unknown;
+      openWindows?: unknown;
+      scanProfile?: unknown;
+      inspectedLabels?: unknown;
+      turn?: unknown;
+      thinkingPreset?: unknown;
+    };
+
+    const screenshotBase64 =
+      typeof body?.screenshotBase64 === 'string' ? body.screenshotBase64.trim() : '';
+    const aiScreenshotBase64 =
+      typeof body?.aiScreenshotBase64 === 'string' ? body.aiScreenshotBase64.trim() : '';
+
+    if (
+      (!screenshotBase64 || screenshotBase64.length < 32) &&
+      (!aiScreenshotBase64 || aiScreenshotBase64.length < 32)
+    ) {
+      res
+        .status(400)
+        .json({ error: 'Tarama için canlı ekran görüntüsü (screenshotBase64) gerekli.' });
+      return;
+    }
+
+    try {
+      const openWindows = Array.isArray(body.openWindows)
+        ? body.openWindows.filter((w): w is string => typeof w === 'string').slice(0, 20)
+        : [];
+      const inspectedLabels = Array.isArray(body.inspectedLabels)
+        ? body.inspectedLabels.filter((s): s is string => typeof s === 'string').slice(0, 20)
+        : [];
+      const scanProfile =
+        body.scanProfile && typeof body.scanProfile === 'object'
+          ? (body.scanProfile as PcScanProfile)
+          : null;
+      const thinkingPreset = resolveThinkingPreset(body.thinkingPreset);
+
+      const result = await planPcDeepScanStep({
+        screenshotBase64: screenshotBase64 || aiScreenshotBase64,
+        aiScreenshotBase64: aiScreenshotBase64 || undefined,
+        screenWidth: Number(body.screenWidth) || 1920,
+        screenHeight: Number(body.screenHeight) || 1080,
+        openWindows,
+        scanProfile,
+        inspectedLabels,
+        turn: Number(body.turn) || 1,
+        thinkingPreset,
+      });
+
+      res.json(result);
     } catch (error) {
       res.status(500).json({ error: formatFriendlyApiError(error) });
     }
@@ -164,6 +243,7 @@ async function startServer() {
     const body = req.body as {
       messages?: unknown;
       model?: string;
+      thinkingPreset?: unknown;
     };
 
     if (!Array.isArray(body?.messages) || body.messages.length === 0) {
@@ -179,6 +259,7 @@ async function startServer() {
     }
 
     const modelConfig = resolveHelyumeModel(body.model);
+    const thinkingPreset = resolveThinkingPreset(body.thinkingPreset);
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -201,6 +282,7 @@ async function startServer() {
       await runHelyumeResearchStream({
         messages: validMessages,
         modelId: modelConfig.id,
+        thinkingPreset,
         emit,
         signal: abortController.signal,
       });

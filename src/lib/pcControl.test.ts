@@ -4,12 +4,16 @@ import {
   applyOwnerInput,
   checkOwnerRelease,
   clampNormCoord,
+  createEmptyScanProfile,
+  formatScanProfileForPrompt,
   generateDesktopAgentPythonScript,
   generateWindowsOneClickBat,
   isSafeLocalAgentUrl,
+  mergeScanDetectionsIntoProfile,
   normalizedToPixelCoords,
   sanitizeDesktopAction,
   sanitizeDesktopActions,
+  sanitizePcScanDetections,
   shouldConfirmDone,
   type PcOwnerArbitrator,
 } from './pcControl.ts';
@@ -18,8 +22,11 @@ import {
   isModelUnlockedForUser,
   isPcControlModel,
   resolveAccessibleHelyumeModel,
+  resolvePcPresetSettings,
+  resolveThinkingPreset,
 } from './models.ts';
 import { POST as pcControlStepPost } from '../../api/pc-control/step.ts';
+import { POST as pcControlScanPost } from '../../api/pc-control/scan.ts';
 
 test('isSafeLocalAgentUrl allows loopback ws/wss endpoints only', () => {
   assert.equal(isSafeLocalAgentUrl('ws://127.0.0.1:8765'), true);
@@ -179,9 +186,9 @@ test('owner arbitrator yields immediately on input and releases after delay', ()
   assert.equal(released.resumeAtMs, null);
 });
 
-test('generated Python v5.1 agent enforces 1600p AI grid, screenDiffPct, replace-text, bottom-right HUD, and voice notification', () => {
+test('generated Python v5.2 agent enforces rotating pixel globe HUD, green click-through scan FX, EnumWindows, queued voice, and Win32 Turkish Q', () => {
   const script = generateDesktopAgentPythonScript(0);
-  assert.ok(script.includes('AGENT_VERSION = "5.1"'));
+  assert.ok(script.includes('AGENT_VERSION = "5.2"'));
   assert.ok(script.includes('HOST = "127.0.0.1"'));
   assert.ok(script.includes('PAIRING_TOKEN = secrets.token_hex(6)'));
   assert.ok(script.includes('SetProcessDpiAwareness(2)'));
@@ -191,6 +198,8 @@ test('generated Python v5.1 agent enforces 1600p AI grid, screenDiffPct, replace
   assert.ok(script.includes('1600, 900'));
   assert.ok(script.includes('annotate_ai_frame'));
   assert.ok(script.includes('screenDiffPct'));
+  assert.ok(script.includes('get_open_windows_win32'));
+  assert.ok(script.includes('EnumWindows'));
   assert.ok(script.includes('aiImageBase64'));
   assert.ok(script.includes('replace_existing'));
   assert.ok(script.includes('pyautogui.press("backspace")'));
@@ -198,6 +207,11 @@ test('generated Python v5.1 agent enforces 1600p AI grid, screenDiffPct, replace
   assert.ok(script.includes('sw - win_w - 18'));
   assert.ok(script.includes('ai_acting_until'));
   assert.ok(script.includes('HelyumeOverlay'));
+  assert.ok(script.includes('globe_lat_lon'));
+  assert.ok(script.includes('set_scan_fx'));
+  assert.ok(script.includes('redraw_scan_overlay'));
+  assert.ok(script.includes('0x80000 | 0x20'));
+  assert.ok(script.includes('SPEECH_QUEUE'));
   assert.ok(script.includes('speak_turkish_async'));
   assert.ok(script.includes('Bitti Efendim!'));
   assert.ok(script.includes('easeOutQuad'));
@@ -217,7 +231,64 @@ test('generated Python v5.1 agent enforces 1600p AI grid, screenDiffPct, replace
   assert.ok(bat.includes('helyume_pc_agent.py'));
 });
 
-test('POST /api/pc-control/step validates JSON, instruction length and screenshot', async () => {
+test('PC Deep Scan detection sanitization, station item merge, and prompt formatting work cleanly', () => {
+  const detections = sanitizePcScanDetections([
+    {
+      label: 'BlueStacks',
+      kind: 'app',
+      x1: 100,
+      y1: 50,
+      x2: 900,
+      y2: 920,
+    },
+    {
+      label: 'Fırın',
+      kind: 'building',
+      x1: 420,
+      y1: 380,
+      x2: 510,
+      y2: 470,
+      items: ['Ekmek', 'Kurabiye', 'Ekmek'],
+    },
+  ]);
+
+  assert.equal(detections.length, 2);
+  assert.deepEqual(detections[1].items, ['Ekmek', 'Kurabiye']);
+  assert.equal(detections[1].inspected, true);
+
+  let profile = createEmptyScanProfile(1920, 1080);
+  profile = mergeScanDetectionsIntoProfile(profile, {
+    openWindows: ['BlueStacks App Player', 'Google Chrome'],
+    gameName: 'Hay Day',
+    detections,
+  });
+
+  // Subsequent scan adds another item to the same Fırın station
+  profile = mergeScanDetectionsIntoProfile(profile, {
+    detections: sanitizePcScanDetections([
+      {
+        label: 'Fırın',
+        kind: 'building',
+        x1: 422,
+        y1: 382,
+        x2: 512,
+        y2: 472,
+        items: ['Mısır Ekmeği'],
+      },
+    ]),
+  });
+
+  assert.equal(profile.apps.length, 1);
+  assert.equal(profile.gameStations.length, 1);
+  assert.deepEqual(profile.gameStations[0].items, ['Ekmek', 'Kurabiye', 'Mısır Ekmeği']);
+
+  const summary = formatScanProfileForPrompt(profile);
+  assert.match(summary, /BlueStacks/);
+  assert.match(summary, /Hay Day/);
+  assert.match(summary, /Fırın @\(467,427\) \[Eşyalar: Ekmek, Kurabiye, Mısır Ekmeği\]/);
+});
+
+test('POST /api/pc-control/step and /api/pc-control/scan validate inputs cleanly', async () => {
   const badJson = await pcControlStepPost(
     new Request('http://localhost/api/pc-control/step', { method: 'POST', body: '{bad' })
   );
@@ -240,11 +311,33 @@ test('POST /api/pc-control/step validates JSON, instruction length and screensho
     })
   );
   assert.equal(missingShot.status, 400);
+
+  const badScanJson = await pcControlScanPost(
+    new Request('http://localhost/api/pc-control/scan', { method: 'POST', body: '{bad' })
+  );
+  assert.equal(badScanJson.status, 400);
+
+  const missingScanShot = await pcControlScanPost(
+    new Request('http://localhost/api/pc-control/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ turn: 1 }),
+    })
+  );
+  assert.equal(missingScanShot.status, 400);
 });
 
-test('RJ-Helyume Control model is properly flagged and accessible to guests', () => {
+test('RJ-Helyume Control model and Default/Plan/Max presets resolve correctly', () => {
   assert.equal(isPcControlModel(PC_CONTROL_MODEL), true);
   assert.equal(isPcControlModel('helyume-aura'), false);
   assert.equal(isModelUnlockedForUser(PC_CONTROL_MODEL, false), true);
   assert.equal(resolveAccessibleHelyumeModel(PC_CONTROL_MODEL, false).id, PC_CONTROL_MODEL);
+
+  assert.equal(resolveThinkingPreset('plan'), 'plan');
+  assert.equal(resolveThinkingPreset('max'), 'max');
+  assert.equal(resolveThinkingPreset('invalid'), 'default');
+
+  assert.equal(resolvePcPresetSettings('default').primaryThinking, 'low');
+  assert.equal(resolvePcPresetSettings('plan').primaryThinking, 'medium');
+  assert.equal(resolvePcPresetSettings('max').primaryThinking, 'high');
 });

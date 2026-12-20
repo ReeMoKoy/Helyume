@@ -83,3 +83,79 @@ export function resolveAccessibleHelyumeModel(
   }
   return resolveHelyumeModel(id);
 }
+
+export type ThinkingPreset = 'default' | 'plan' | 'max';
+
+export interface ThinkingPresetConfig {
+  id: ThinkingPreset;
+  label: string;
+  shortDesc: string;
+}
+
+export const THINKING_PRESETS: readonly ThinkingPresetConfig[] = [
+  {
+    id: 'default',
+    label: 'Default',
+    shortDesc: 'Günlük hız ve doğallık dengesi',
+  },
+  {
+    id: 'plan',
+    label: 'Plan',
+    shortDesc: 'Önce adım adım planlar, sonra uygular',
+  },
+  {
+    id: 'max',
+    label: 'Max',
+    shortDesc: 'En yüksek akıl yürütme ve doğrulama derinliği',
+  },
+] as const;
+
+export const DEFAULT_THINKING_PRESET: ThinkingPreset = 'default';
+
+export function resolveThinkingPreset(raw?: unknown): ThinkingPreset {
+  if (raw === 'plan' || raw === 'max' || raw === 'default') {
+    return raw;
+  }
+  return DEFAULT_THINKING_PRESET;
+}
+
+export function resolvePcPresetSettings(preset: ThinkingPreset): {
+  primaryModel: string;
+  primaryThinking: 'minimal' | 'low' | 'medium' | 'high';
+  fallbackModel: string;
+  fallbackThinking: 'minimal' | 'low' | 'medium' | 'high';
+  timeoutMs: number;
+  label: string;
+} {
+  switch (preset) {
+    case 'max':
+      return {
+        primaryModel: 'gemini-4-hydrogen',
+        primaryThinking: 'high',
+        fallbackModel: 'gemini-helium',
+        fallbackThinking: 'medium',
+        timeoutMs: 16500,
+        label: 'Max · Derin Akıl',
+      };
+    case 'plan':
+      return {
+        primaryModel: 'gemini-4-hydrogen',
+        primaryThinking: 'medium',
+        fallbackModel: 'gemini-helium',
+        fallbackThinking: 'low',
+        timeoutMs: 13500,
+        label: 'Plan · Stratejik',
+      };
+    case 'default':
+    default:
+      return {
+        primaryModel: 'gemini-helium',
+        primaryThinking: 'low',
+        fallbackModel: 'gemini-4-hydrogen',
+        fallbackThinking: 'low',
+        timeoutMs: 9500,
+        label: 'Default · Dengeli',
+      };
+  }
+}
+
