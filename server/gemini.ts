@@ -28,6 +28,8 @@ const FIRST_TOKEN_TIMEOUT_MS = 1800;
 const FALLBACK_TIMEOUT_MS = 6000;
 
 let cachedClient: { apiKey: string; ai: GoogleGenAI } | null = null;
+let cachedAudioClient: { apiKey: string; ai: GoogleGenAI } | null = null;
+const cachedSpeechWav = new Map<string, string>();
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -42,7 +44,7 @@ function getAiClient(): GoogleGenAI {
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 25000,
+      timeout: 22000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -50,6 +52,95 @@ function getAiClient(): GoogleGenAI {
   });
   cachedClient = { apiKey, ai };
   return ai;
+}
+
+function getAudioAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY tanımlı değil. Lütfen sunucu ortam değişkenlerini kontrol edin.'
+    );
+  }
+  if (cachedAudioClient && cachedAudioClient.apiKey === apiKey) {
+    return cachedAudioClient.ai;
+  }
+  const ai = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      timeout: 12000,
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+  cachedAudioClient = { apiKey, ai };
+  return ai;
+}
+
+export async function synthesizeDesktopSpeechWav(text: string): Promise<string | null> {
+  const cleaned = text.trim().slice(0, 140) || 'Bitti Efendim!';
+  const cached = cachedSpeechWav.get(cleaned);
+  if (cached) return cached;
+
+  try {
+    const audioAi = getAudioAiClient();
+    const interaction = await withTimeout(
+      audioAi.interactions.create({
+        model: 'gemini-3.8-flash-lite-tts',
+        input: [
+          {
+            type: 'text',
+            text: cleaned,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: 'Clear, warm, polite Turkish personal assistant',
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'tr-TR',
+              voice: 'Zephyr',
+            },
+          ],
+        },
+        store: false,
+      }),
+      6500,
+      'TTS zaman aşımı'
+    );
+    const data = interaction.output_audio?.data ?? null;
+    if (data) {
+      cachedSpeechWav.set(cleaned, data);
+    }
+    return data;
+  } catch (err) {
+    console.warn('Masaüstü TTS oluşturulamadı, yerel ses kullanılacak:', err);
+    return null;
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`DEADLINE_EXCEEDED: ${label}`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 function getModelStyleRule(modelId: HelyumeModelId): string {
@@ -648,13 +739,8 @@ export async function planNextDesktopActions(params: {
 
   const historyText =
     params.history.length > 0
-      ? `Şimdiye kadar uygulanan son adımlar:\n${params.history.map((h, i) => `${i + 1}. ${h}`).join('\n')}`
-      : 'Henüz hiçbir adım uygulanmadı.';
-
-  const checklistText =
-    currentChecklist.length > 0
-      ? `Mevcut Görev Kontrol Listesi:\n${currentChecklist.map((c, i) => `${i + 1}. [${c.status}] ${c.label}`).join('\n')}`
-      : 'Kontrol listesi henüz oluşturulmadı — bu ilk turda kullanıcının hedefini 2 ila 6 net aşamaya böl.';
+      ? `Son uygulanan hamleler:\n${params.history.map((h, i) => `${i + 1}. ${h}`).join('\n')}`
+      : 'Görev yeni başladı.';
 
   const cursorText =
     typeof params.cursorX === 'number' && typeof params.cursorY === 'number'
@@ -662,34 +748,31 @@ export async function planNextDesktopActions(params: {
       : '';
 
   const verifyNotice = verifyCompletion
-    ? 'KRİTİK DOĞRULAMA TURU: Önceki turda tüm maddelerin bittiğini söyledin. Bu YENİ canlı masaüstü ekran görüntüsünü dikkatle incele! Kullanıcının istediği HER aşama ekranda gerçekten ve eksiksiz tamamlandıysa tek başına "done" döndür; tek bir ayrıntı bile eksik veya hala yükleniyorsa "done" VERME, eksik kalan adımları hemen üret!'
+    ? 'SON KONTROL TURU: Önceki turda görevin tamamlandığını belirttin. Bu YENİ canlı ekran görüntüsünü incele; kullanıcının istediği her şey ekranda gerçekten bittiyse tek başına "done" döndür, eksik veya yüklenen bir yer varsa "done" VERME, fareyle devam et!'
     : '';
 
   const stuckNotice = params.stuckHint
-    ? `TAKILMA UYARISI: ${params.stuckHint} — Aynı koordinata tıklamayı tekrarlama! Mutlaka farklı bir yöntem dene (örn. Win tuşu + arama, Alt+Tab, Ctrl+L, Tab/Enter, Scroll veya pencere odaklama).`
+    ? `TAKILMA UYARISI: ${params.stuckHint} — Aynı koordinata tıklamayı tekrarlama; ekranda başka bir öğeye tıklamayı veya kaydırmayı dene.`
     : '';
 
   const systemInstruction = [
-    'Sen RJ-Helyume Control adlı profesyonel Windows/Masaüstü Computer Use ajanısın.',
-    'Kullanıcının kendi ana bilgisayarının canlı ekranını görüyor ve gerçek fare + Türkçe Q klavye eylemleri üretiyorsun.',
+    'Sen RJ-Helyume Control adlı otonom Windows/Masaüstü faresini kontrol eden yapay zekasın.',
+    'Kullanıcının canlı ekranını görüyor ve kendi kararlarınla işi sonuna kadar fare + klavye ile tamamlıyorsun.',
     '',
-    '1) NİYET & KONTROL LİSTESİ DİSİPLİNİ:',
-    '- Kullanıcı kısa bile yazsa önce "understoodGoal" alanına hedefi net Türkçe yaz, "checklist" dizisine hedef tamamlanana kadar yapılacak 2–6 somut aşamayı koy.',
-    '- "completedChecklistCount" alanında yalnızca ŞU ANKİ ekran görüntüsünde gerçekten bitmiş gördüğün aşama sayısını bildir.',
-    '- "observation" alanına ekranda şu an açık pencereleri/odaktaki alanı kısaca yaz; "thought" alanına ise bir sonraki mantıklı hamleyi yaz.',
+    '1) FARE ÖNCELİKLİ OTONOM KONTROL (KOMUT YERİNE FARE İLE YAP):',
+    '- Eylemleri ezbere klavye kısayolları (Win+R, Alt+Tab, CMD vb.) ile DEĞİL, doğrudan FARE İLE GÖRSEL OLARAK yap!',
+    '- Bir pencereyi kapatmadan gizlemek için pencerenin sağ üstündeki simge durumuna küçültme (_) düğmesine FARE ile tıkla (asla X kapatma düğmesine basma) veya görev çubuğundaki uygulamaya FARE ile tıkla.',
+    '- Oyunlarda veya uygulamalarda (ör. BlueStacks, Hay Day, tarayıcı, programlar): fareyi hedef öğeye götürüp click / double_click yap; sürükleyip bırakma gereken işlerde (ekin ekme, ürün sürükleme, haritayı kaydırma) drag(x, y, x2, y2) veya scroll kullan.',
+    '- Yazı yazmak için önce fareyle metin kutusuna click yap, sonra type ile Türkçe Q uyumlu metin yaz.',
+    '- Ekranın üst-orta kısmındaki yuvarlak "Helyume" durum göstergesi kendi göstergendir, asla onun üzerine tıklama.',
     '',
-    '2) ERKEN BİTİRME VE YARIM BIRAKMA KESİNLİKLE YASAK:',
-    '- Uygulama açılır açılmaz, tarayıcıya yeni adres yazılır yazılmaz veya oyun/program yüklenirken ASLA "done" döndürme; "wait" (900..2500 ms) kullan ve sonraki ekranda devam et!',
-    '- Bir tıklama veya kısayoldan sonra sonucu yeni ekran görüntüsünde görmeden ASLA aynı turda "done" ekleme.',
-    '- Çok aşamalı görevlerde (ör. "şunu aç, sonra bunu bul, şunu yaz/kur/başlat") tüm aşamalar bitmeden "done" YASAKTIR.',
-    '- "done" yalnızca TÜM checklist maddeleri ekranda açıkça tamamlandıysa tek başına döndürülür ve "evidence" alanına ekrandaki somut kanıt yazılır.',
+    '2) KENDİ STRATEJİNİ BELİRLE VE YARIM BIRAKMA:',
+    '- Sabit şablon adım listesine bağlı kalma; şu an ekranda ne görüyorsan ona göre sıradaki en mantıklı 1-3 fare/klavye hamlesini üret.',
+    '- "observation" alanına ekranda şu an ne gördüğünü 1 kısa cümlede yaz; "thought" alanına şu an yapacağın hamleyi kısa Türkçe yaz (bu metin masaüstündeki yuvarlak Helyume simgesinin altında canlı gösterilir).',
+    '- İş tamamen bitmeden veya uygulama/ekran yüklenirken ASLA "done" döndürme; "wait" (700..2200 ms) kullan ve devam et. Yalnızca görev eksiksiz bittiğinde tek başına "done" döndür.',
     '',
-    '3) TÜRKÇE Q KLAVYE VE EYLEM KALİTESİ:',
-    '- Yerel köprü Windows Win32 SendInput UTF-16 Unicode kullandığı için "type" eylemi ç, ğ, ı, İ, ö, ş, ü, Ç, Ğ, Ö, Ş, Ü, q, Q, w, x, @, /, :, ?, ! karakterlerini hatasız yazar.',
-    '- "key" ile tek harf ("q", "w", "ğ" vb.) veya özel tuş ("enter", "tab", "escape", "win", "backspace", "space", "up", "down", "left", "right", "f11") basılabilir.',
-    '- Uygulama açmanın en güvenilir yolu: hotkey(["win"]) -> wait(450) -> type("uygulama adı") -> wait(350) -> key("enter") veya masaüstü/görev çubuğundaki simgeye click/double_click yapmaktır.',
-    '- Tarayıcı adres çubuğu için: hotkey(["ctrl", "l"]) -> wait(200) -> type("...") -> key("enter").',
-    '- x, y, x2, y2 değerleri sol-üst (0,0), sağ-alt (1000,1000) normalize edilir (DPI ölçekleme köprüde otomatik düzeltilmiştir).',
+    '3) KOORDİNATLAR VE EYLEMLER:',
+    '- x, y, x2, y2 değerleri sol-üst (0,0), sağ-alt (1000,1000) normalize edilir.',
     '- Eylemler: click(x,y) | double_click(x,y) | right_click(x,y) | move(x,y) | drag(x,y,x2,y2) | type(text) | key(key) | hold_key(key,ms) | hotkey(keys) | scroll(dy) | wait(ms) | done(reason,evidence).',
   ].join('\n');
 
@@ -699,11 +782,6 @@ export async function planNextDesktopActions(params: {
       understoodGoal: { type: 'string' },
       observation: { type: 'string' },
       thought: { type: 'string' },
-      checklist: {
-        type: 'array',
-        items: { type: 'string' },
-      },
-      completedChecklistCount: { type: 'number' },
       actions: {
         type: 'array',
         items: {
@@ -729,76 +807,74 @@ export async function planNextDesktopActions(params: {
         },
       },
     },
-    required: [
-      'understoodGoal',
-      'observation',
-      'thought',
-      'checklist',
-      'completedChecklistCount',
-      'actions',
-    ],
+    required: ['understoodGoal', 'observation', 'thought', 'actions'],
   };
 
-  const candidates: Array<{ model: string; thinkingLevel: 'minimal' | 'low' | 'medium' }> =
+  const candidates: Array<{
+    model: string;
+    thinkingLevel: 'minimal' | 'low';
+    timeoutMs: number;
+  }> =
     mode === 'fast'
       ? [
-          { model: 'gemini-helium', thinkingLevel: 'low' },
-          { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
-          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' },
+          { model: 'gemini-helium', thinkingLevel: 'minimal', timeoutMs: 6500 },
+          { model: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 8500 },
+          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal', timeoutMs: 5500 },
         ]
       : [
-          { model: 'gemini-4-hydrogen', thinkingLevel: 'medium' },
-          { model: 'gemini-helium', thinkingLevel: 'low' },
-          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' },
+          { model: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 9500 },
+          { model: 'gemini-helium', thinkingLevel: 'minimal', timeoutMs: 6500 },
+          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal', timeoutMs: 5500 },
         ];
 
   let lastError: unknown;
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
     try {
-      const interaction = await ai.interactions.create({
-        model: candidate.model,
-        system_instruction: systemInstruction,
-        generation_config: {
-          thinking_level: candidate.thinkingLevel,
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: responseSchema,
-        },
-        store: false,
-        input: [
-          {
-            type: 'image',
-            mime_type: 'image/jpeg',
-            data: base64,
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: candidate.model,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: candidate.thinkingLevel,
           },
-          {
+          response_format: {
             type: 'text',
-            text: [
-              `Hedef Görev: ${cleaned}`,
-              `Ekran Çözünürlüğü: ${params.screenWidth}x${params.screenHeight} · Tamamlanan Hamle Sayısı: ${executedSteps}`,
-              cursorText,
-              checklistText,
-              historyText,
-              stuckNotice,
-              verifyNotice,
-              'Canlı ekran görüntüsünü analiz et, kontrol listesini güncelle ve sonraki 1-3 somut masaüstü eylemini JSON olarak döndür.',
-            ]
-              .filter(Boolean)
-              .join('\n\n'),
+            mime_type: 'application/json',
+            schema: responseSchema,
           },
-        ],
-      });
+          store: false,
+          input: [
+            {
+              type: 'image',
+              mime_type: 'image/jpeg',
+              data: base64,
+            },
+            {
+              type: 'text',
+              text: [
+                `Görev: ${cleaned}`,
+                `Ekran: ${params.screenWidth}x${params.screenHeight} · Yapılan Hamle: ${executedSteps}`,
+                cursorText,
+                historyText,
+                stuckNotice,
+                verifyNotice,
+                'Canlı ekranı incele ve sonraki 1-3 fare/klavye eylemini JSON olarak döndür.',
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+            },
+          ],
+        }),
+        candidate.timeoutMs,
+        `${candidate.model} yanıt süresi aşıldı`
+      );
 
       const rawText = (interaction.output_text ?? '').trim();
       const parsed = JSON.parse(rawText || '{}') as {
         understoodGoal?: unknown;
         observation?: unknown;
         thought?: unknown;
-        checklist?: unknown;
-        completedChecklistCount?: unknown;
         actions?: unknown;
       };
 
@@ -809,24 +885,13 @@ export async function planNextDesktopActions(params: {
       const observation =
         typeof parsed.observation === 'string' && parsed.observation.trim()
           ? parsed.observation.trim().slice(0, 240)
-          : 'Canlı masaüstü karesi incelendi.';
+          : 'Canlı masaüstü incelendi.';
       const thought =
         typeof parsed.thought === 'string' && parsed.thought.trim()
-          ? parsed.thought.trim().slice(0, 320)
-          : 'Sonraki masaüstü hamlesi uygulanıyor.';
+          ? parsed.thought.trim().slice(0, 220)
+          : 'Sonraki hamle uygulanıyor.';
 
-      const tentativeChecklist = normalizeDesktopChecklist(
-        parsed.checklist,
-        currentChecklist,
-        parsed.completedChecklistCount,
-        false
-      );
-
-      const allowDone =
-        executedSteps > 0 &&
-        tentativeChecklist.checklist.length > 0 &&
-        tentativeChecklist.completedChecklistCount >= tentativeChecklist.checklist.length;
-
+      const allowDone = executedSteps > 0;
       let actions = sanitizeDesktopActions(parsed.actions ?? parsed, {
         allowDone,
         maxSteps: 3,
@@ -834,8 +899,6 @@ export async function planNextDesktopActions(params: {
 
       const doneGate = shouldConfirmDone({
         executedSteps,
-        checklistCount: tentativeChecklist.checklist.length,
-        completedChecklistCount: tentativeChecklist.completedChecklistCount,
         verifyCompletion,
         actions,
       });
@@ -844,16 +907,16 @@ export async function planNextDesktopActions(params: {
         actions = [
           {
             type: 'wait',
-            ms: 700,
-            reason: 'Tamamlanma durumu taze ekran görüntüsüyle doğrulanıyor',
+            ms: 650,
+            reason: 'Son durum taze ekranla doğrulanıyor',
           },
         ];
       }
 
       const normalized = normalizeDesktopChecklist(
-        parsed.checklist,
+        [],
         currentChecklist,
-        parsed.completedChecklistCount,
+        doneGate.canFinishNow ? 2 : 0,
         doneGate.canFinishNow
       );
 

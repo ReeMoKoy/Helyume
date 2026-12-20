@@ -45,11 +45,11 @@ export interface DesktopAgentLogEntry {
   meta?: string;
 }
 
-export const DESKTOP_AGENT_VERSION = '4.0';
+export const DESKTOP_AGENT_VERSION = '5.0';
 export const DEFAULT_AGENT_WS_URL = 'ws://127.0.0.1:8765';
-export const DEFAULT_OWNER_RESUME_DELAY_SEC = 2.5;
-export const DELAY_OPTIONS = [1.5, 2.5, 4] as const;
-export const DEFAULT_STEP_LIMIT = 40;
+export const DEFAULT_OWNER_RESUME_DELAY_SEC = 0;
+export const DELAY_OPTIONS = [0, 2, 4] as const;
+export const DEFAULT_STEP_LIMIT = 240;
 export const STEP_LIMIT_OPTIONS = [25, 40, 80] as const;
 
 const ALLOWED_ACTION_TYPES = new Set<DesktopActionType>([
@@ -272,8 +272,8 @@ export function sanitizeDesktopActions(
 
 export function shouldConfirmDone(params: {
   executedSteps: number;
-  checklistCount: number;
-  completedChecklistCount: number;
+  checklistCount?: number;
+  completedChecklistCount?: number;
   verifyCompletion: boolean;
   actions: DesktopAction[];
 }): {
@@ -285,9 +285,6 @@ export function shouldConfirmDone(params: {
     return { canFinishNow: false, needsVerificationPass: false };
   }
   if (params.executedSteps <= 0) {
-    return { canFinishNow: false, needsVerificationPass: false };
-  }
-  if (params.checklistCount > 0 && params.completedChecklistCount < params.checklistCount) {
     return { canFinishNow: false, needsVerificationPass: false };
   }
   if (!params.verifyCompletion) {
@@ -328,18 +325,19 @@ export function checkOwnerRelease(
   return state;
 }
 
-export function generateDesktopAgentPythonScript(defaultResumeDelaySec = 2.5): string {
+export function generateDesktopAgentPythonScript(defaultResumeDelaySec = 0): string {
   const safeDelay = Number.isFinite(defaultResumeDelaySec)
-    ? Math.max(0.5, Math.min(10, defaultResumeDelaySec))
-    : 2.5;
+    ? Math.max(0, Math.min(10, defaultResumeDelaySec))
+    : 0;
 
   return `#!/usr/bin/env python3
 """
 RJ-Helyume Ana PC Köprüsü v${DESKTOP_AGENT_VERSION}
 - Windows Yüksek DPI (125%/150%/200%) tam piksel hizalaması
-- Pure Win32 SendInput UTF-16 Unicode Türkçe Q klavye (ç,ğ,ı,İ,ö,ş,ü,q,Q,w,x,clipboard bağımsız)
-- Fiziksel fare/klavye hareketinde anlık AI duraklatma (Owner Arbitration)
-- 1440x810 net JPEG ekran yakalama & asenkron yürütme
+- Pure Win32 SendInput UTF-16 Unicode Türkçe Q klavye
+- Yumuşak gerçek fare hareketi (moveTo easeOutQuad) ve oyun/masaüstü sürükleme
+- Masaüstü üstünde yüzen yuvarlak "Helyume" durum göstergesi (Tkinter HUD)
+- Görev bitince PC hoparlöründen sesli "Bitti Efendim!" bildirimi
 """
 
 import asyncio
@@ -350,8 +348,11 @@ import io
 import json
 import math
 import platform
+import queue
 import secrets
+import subprocess
 import sys
+import threading
 import time
 
 try:
@@ -366,6 +367,20 @@ except ImportError as exc:
     print("Kurmak için şu komutu çalıştırın:")
     print("  pip install websockets pyautogui pynput mss pillow")
     sys.exit(1)
+
+try:
+    import tkinter as tk
+    HAS_TK = True
+except Exception:
+    tk = None
+    HAS_TK = False
+
+try:
+    import winsound
+    HAS_WINSOUND = True
+except Exception:
+    winsound = None
+    HAS_WINSOUND = False
 
 AGENT_VERSION = "${DESKTOP_AGENT_VERSION}"
 KEYBOARD_LAYOUT = "tr-q"
@@ -415,6 +430,155 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
 
 
+class HelyumeOverlay:
+    def __init__(self):
+        self._queue = queue.Queue()
+        self._thread = None
+        if HAS_TK:
+            self._thread = threading.Thread(target=self._run_tk, daemon=True)
+            self._thread.start()
+
+    def set_status(self, text: str, state: str = "working"):
+        if not HAS_TK:
+            return
+        self._queue.put(("status", str(text or "")[:110], str(state or "working")))
+
+    def _run_tk(self):
+        try:
+            root = tk.Tk()
+            root.overrideredirect(True)
+            root.attributes("-topmost", True)
+            bg_key = "#010203"
+            root.configure(bg=bg_key)
+            if IS_WINDOWS:
+                try:
+                    root.attributes("-transparentcolor", bg_key)
+                    root.attributes("-toolwindow", True)
+                except Exception:
+                    pass
+
+            win_w = 270
+            win_h = 148
+            sw = root.winfo_screenwidth()
+            x0 = max(12, (sw - win_w) // 2)
+            root.geometry(f"{win_w}x{win_h}+{x0}+10")
+
+            canvas = tk.Canvas(root, width=win_w, height=win_h, bg=bg_key, highlightthickness=0)
+            canvas.pack(fill="both", expand=True)
+
+            cx = win_w // 2
+            cy = 40
+            r = 34
+            glow = canvas.create_oval(
+                cx - r - 3, cy - r - 3, cx + r + 3, cy + r + 3,
+                fill="#161820", outline="#A8C7FA", width=3
+            )
+            canvas.create_oval(
+                cx - r + 2, cy - r + 2, cx + r - 2, cy + r - 2,
+                fill="#1B1E29", outline=""
+            )
+            canvas.create_text(
+                cx, cy, text="Helyume", fill="#FFFFFF",
+                font=("Segoe UI", 10, "bold")
+            )
+
+            # Rounded status card under circle
+            pill_bg = canvas.create_rectangle(
+                14, 84, win_w - 14, 138,
+                fill="#15171E", outline="#2E3648", width=1
+            )
+            status_txt = canvas.create_text(
+                win_w // 2, 111,
+                text="Bağlantı bekleniyor...",
+                fill="#E3E3E3",
+                width=win_w - 44,
+                justify="center",
+                font=("Segoe UI", 9)
+            )
+
+            drag_state = {"x": 0, "y": 0}
+
+            def start_drag(ev):
+                drag_state["x"] = ev.x
+                drag_state["y"] = ev.y
+
+            def do_drag(ev):
+                nx = root.winfo_x() + (ev.x - drag_state["x"])
+                ny = root.winfo_y() + (ev.y - drag_state["y"])
+                root.geometry(f"+{nx}+{ny}")
+
+            canvas.bind("<ButtonPress-1>", start_drag)
+            canvas.bind("<B1-Motion>", do_drag)
+
+            colors = {
+                "idle": ("#64748B", "#E3E3E3", "#2E3648"),
+                "working": ("#A8C7FA", "#FFFFFF", "#3B4A66"),
+                "paused": ("#FBBF24", "#FEF3C7", "#785C1E"),
+                "done": ("#34D399", "#A7F3D0", "#1E6B52"),
+                "error": ("#F87171", "#FECACA", "#6E2A2A"),
+            }
+
+            def poll():
+                try:
+                    while True:
+                        item = self._queue.get_nowait()
+                        if item[0] == "status":
+                            _, msg, st = item
+                            ring_col, txt_col, border_col = colors.get(st, colors["working"])
+                            canvas.itemconfig(glow, outline=ring_col)
+                            canvas.itemconfig(pill_bg, outline=border_col)
+                            canvas.itemconfig(status_txt, text=msg or "Hazır", fill=txt_col)
+                except queue.Empty:
+                    pass
+                root.after(80, poll)
+
+            root.after(80, poll)
+            root.mainloop()
+        except Exception as exc:
+            print("Masaüstü göstergesi başlatılamadı:", exc)
+
+
+OVERLAY = HelyumeOverlay()
+
+
+def speak_turkish_async(text: str, audio_b64: str = ""):
+    def _runner():
+        if IS_WINDOWS and HAS_WINSOUND and audio_b64:
+            try:
+                wav_bytes = base64.b64decode(audio_b64)
+                winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+                return
+            except Exception as exc:
+                print("WAV ses çalma hatası:", exc)
+
+        if IS_WINDOWS:
+            safe_txt = (text or "Bitti Efendim!").replace("'", " ")
+            ps_cmd = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "$s.Rate = 0; "
+                f"$s.Speak('{safe_txt}');"
+            )
+            try:
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
+                    timeout=8,
+                    creationflags=creation_flags,
+                    check=False,
+                )
+                return
+            except Exception:
+                pass
+        if IS_WINDOWS and HAS_WINSOUND:
+            try:
+                winsound.MessageBeep(winsound.MB_OK)
+            except Exception:
+                pass
+
+    threading.Thread(target=_runner, daemon=True).start()
+
+
 def send_unicode_text_win32(text: str):
     if not text:
         return
@@ -449,6 +613,8 @@ def send_unicode_text_win32(text: str):
 
 def mark_human_input():
     global last_human_input_ts
+    if RESUME_DELAY_SEC <= 0:
+        return
     if time.monotonic() < ai_acting_until:
         return
     last_human_input_ts = time.monotonic()
@@ -456,7 +622,7 @@ def mark_human_input():
 
 def on_move(x, y):
     global last_mouse_pos
-    if time.monotonic() < ai_acting_until:
+    if RESUME_DELAY_SEC <= 0 or time.monotonic() < ai_acting_until:
         last_mouse_pos = (x, y)
         return
     if last_mouse_pos is None:
@@ -464,7 +630,7 @@ def on_move(x, y):
         return
     dist = math.hypot(x - last_mouse_pos[0], y - last_mouse_pos[1])
     last_mouse_pos = (x, y)
-    if dist >= 10:
+    if dist >= 45:
         mark_human_input()
 
 
@@ -482,6 +648,8 @@ def on_press(key):
 
 
 def owner_remaining_sec() -> float:
+    if RESUME_DELAY_SEC <= 0:
+        return 0.0
     elapsed = time.monotonic() - last_human_input_ts
     if last_human_input_ts > 0 and elapsed < RESUME_DELAY_SEC:
         return round(RESUME_DELAY_SEC - elapsed, 2)
@@ -511,9 +679,9 @@ def capture_screen_sync():
         except Exception:
             cursor_nx, cursor_ny = 500, 500
 
-        img.thumbnail((1440, 810), Image.Resampling.LANCZOS)
+        img.thumbnail((1280, 720), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=74, optimize=True)
+        img.save(buf, format="JPEG", quality=68, optimize=True)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return {
             "type": "screenshot",
@@ -542,46 +710,54 @@ def press_single_key(key_name: str):
 
 
 def execute_action_sync(action: dict) -> dict:
-    global ai_acting_until
+    global ai_acting_until, last_mouse_pos
     if owner_remaining_sec() > 0:
         return {"type": "action_deferred", "remainingSec": owner_remaining_sec()}
 
     w, h = pyautogui.size()
     atype = str(action.get("type", "wait")).lower()
-    ai_acting_until = time.monotonic() + 0.55
+    reason = str(action.get("reason", "")).strip()
+    if reason:
+        OVERLAY.set_status(reason, "working")
+
+    ai_acting_until = time.monotonic() + 1.4
 
     try:
         if atype == "click":
             x, y = to_screen_xy(action.get("x", 500), action.get("y", 500), w, h)
-            pyautogui.moveTo(x, y, duration=0.12)
+            pyautogui.moveTo(x, y, duration=0.32, tween=pyautogui.easeOutQuad)
             pyautogui.click(x, y)
         elif atype == "double_click":
             x, y = to_screen_xy(action.get("x", 500), action.get("y", 500), w, h)
-            pyautogui.moveTo(x, y, duration=0.12)
+            pyautogui.moveTo(x, y, duration=0.32, tween=pyautogui.easeOutQuad)
             pyautogui.doubleClick(x, y)
         elif atype == "right_click":
             x, y = to_screen_xy(action.get("x", 500), action.get("y", 500), w, h)
-            pyautogui.moveTo(x, y, duration=0.12)
+            pyautogui.moveTo(x, y, duration=0.32, tween=pyautogui.easeOutQuad)
             pyautogui.rightClick(x, y)
         elif atype == "move":
             x, y = to_screen_xy(action.get("x", 500), action.get("y", 500), w, h)
-            pyautogui.moveTo(x, y, duration=0.15)
+            pyautogui.moveTo(x, y, duration=0.35, tween=pyautogui.easeOutQuad)
         elif atype == "drag":
             x1, y1 = to_screen_xy(action.get("x", 400), action.get("y", 400), w, h)
             x2, y2 = to_screen_xy(action.get("x2", 600), action.get("y2", 600), w, h)
-            ai_acting_until = time.monotonic() + 0.85
-            pyautogui.moveTo(x1, y1, duration=0.12)
-            pyautogui.dragTo(x2, y2, duration=0.35, button="left")
+            ai_acting_until = time.monotonic() + 1.8
+            pyautogui.moveTo(x1, y1, duration=0.25, tween=pyautogui.easeOutQuad)
+            pyautogui.mouseDown(button="left")
+            time.sleep(0.08)
+            pyautogui.moveTo(x2, y2, duration=0.55, tween=pyautogui.easeInOutQuad)
+            time.sleep(0.06)
+            pyautogui.mouseUp(button="left")
         elif atype == "type":
             text = str(action.get("text", ""))
-            ai_acting_until = time.monotonic() + max(0.55, len(text) * 0.02 + 0.35)
+            ai_acting_until = time.monotonic() + max(1.0, len(text) * 0.02 + 0.6)
             type_unicode_text(text)
         elif atype == "key":
             press_single_key(str(action.get("key", "enter")))
         elif atype == "hold_key":
             key_name = str(action.get("key", "w")).lower()
             ms = max(100, min(5000, int(action.get("ms", 600))))
-            ai_acting_until = time.monotonic() + (ms / 1000.0) + 0.35
+            ai_acting_until = time.monotonic() + (ms / 1000.0) + 0.8
             pyautogui.keyDown(key_name)
             time.sleep(ms / 1000.0)
             pyautogui.keyUp(key_name)
@@ -597,7 +773,11 @@ def execute_action_sync(action: dict) -> dict:
             time.sleep(ms / 1000.0)
         return {"type": "action_done", "actionType": atype}
     finally:
-        ai_acting_until = time.monotonic() + 0.15
+        try:
+            last_mouse_pos = pyautogui.position()
+        except Exception:
+            pass
+        ai_acting_until = time.monotonic() + 0.65
 
 
 async def handler(ws, _path=None):
@@ -611,6 +791,7 @@ async def handler(ws, _path=None):
             rem = owner_remaining_sec()
             if rem > 0 and time.monotonic() - last_sent >= 0.2:
                 try:
+                    OVERLAY.set_status("Kontrol sende — bekleniyor", "paused")
                     await ws.send(json.dumps({"type": "owner_override", "remainingSec": rem}))
                     last_sent = time.monotonic()
                 except Exception:
@@ -631,6 +812,7 @@ async def handler(ws, _path=None):
                     str(msg.get("token", "")), PAIRING_TOKEN
                 ):
                     authed = True
+                    OVERLAY.set_status("Bağlandı — görev bekleniyor", "idle")
                     await ws.send(
                         json.dumps(
                             {
@@ -653,9 +835,16 @@ async def handler(ws, _path=None):
             if mtype == "ping":
                 await ws.send(json.dumps({"type": "pong"}))
             elif mtype == "set_delay":
-                val = float(msg.get("seconds", 2.5))
-                RESUME_DELAY_SEC = max(0.5, min(10.0, val))
+                val = float(msg.get("seconds", 0))
+                RESUME_DELAY_SEC = max(0.0, min(10.0, val))
                 await ws.send(json.dumps({"type": "delay_updated", "seconds": RESUME_DELAY_SEC}))
+            elif mtype == "status":
+                OVERLAY.set_status(str(msg.get("text", "")), str(msg.get("state", "working")))
+            elif mtype == "speak":
+                txt = str(msg.get("text", "Bitti Efendim!"))
+                audio_b64 = str(msg.get("audioBase64", ""))
+                OVERLAY.set_status(txt, "done")
+                speak_turkish_async(txt, audio_b64)
             elif mtype == "capture":
                 shot = await loop.run_in_executor(EXECUTOR, capture_screen_sync)
                 await ws.send(json.dumps(shot))
@@ -666,6 +855,7 @@ async def handler(ws, _path=None):
     finally:
         if monitor_task:
             monitor_task.cancel()
+        OVERLAY.set_status("Bağlantı kapatıldı", "idle")
 
 
 async def main():
@@ -673,12 +863,12 @@ async def main():
         on_move=on_move, on_click=on_click, on_scroll=on_scroll
     ).start()
     pynput_keyboard.Listener(on_press=on_press).start()
+    OVERLAY.set_status("Bağlantı bekleniyor...", "idle")
     print("=" * 60)
     print(f"RJ-Helyume Ana PC Köprüsü v{AGENT_VERSION} Hazır!")
     print(f"Adres : ws://{HOST}:{PORT}")
     print(f"Kod   : {PAIRING_TOKEN}")
-    print(f"Klavye: Türkçe Q (Win32 UTF-16 Unicode)")
-    print(f"Bırakma Süresi: {RESUME_DELAY_SEC} sn (fareyi oynatınca durur)")
+    print(f"Klavye: Türkçe Q (Win32 UTF-16 Unicode) · Helyume Yuvarlak HUD Açık")
     print("=" * 60)
     async with websockets.serve(handler, HOST, PORT, max_size=12 * 1024 * 1024):
         await asyncio.Future()

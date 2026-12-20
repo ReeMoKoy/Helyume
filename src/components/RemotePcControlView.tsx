@@ -3,8 +3,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
-  CheckCircle2,
-  Circle,
   Copy,
   Download,
   FileCode2,
@@ -24,13 +22,11 @@ import {
   DEFAULT_STEP_LIMIT,
   DELAY_OPTIONS,
   DESKTOP_AGENT_VERSION,
-  STEP_LIMIT_OPTIONS,
   generateDesktopAgentPythonScript,
   isSafeLocalAgentUrl,
   sanitizeDesktopActions,
   type DesktopAction,
   type DesktopAgentLogEntry,
-  type DesktopChecklistItem,
   type PcControlMode,
   type PcEngineMode,
 } from '../lib/pcControl';
@@ -81,7 +77,6 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
   const [pairingToken, setPairingToken] = useState('');
   const [resumeDelaySec, setResumeDelaySec] = useState<number>(DEFAULT_OWNER_RESUME_DELAY_SEC);
   const [engineMode, setEngineMode] = useState<PcEngineMode>('smart');
-  const [stepLimit, setStepLimit] = useState<number>(DEFAULT_STEP_LIMIT);
   const [mode, setMode] = useState<PcControlMode>('disconnected');
   const [connecting, setConnecting] = useState(false);
   const [agentVersion, setAgentVersion] = useState<string | null>(null);
@@ -107,7 +102,6 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
   );
   const [stepCount, setStepCount] = useState(0);
   const [understoodGoal, setUnderstoodGoal] = useState<string | null>(null);
-  const [checklist, setChecklist] = useState<DesktopChecklistItem[]>([]);
   const [logs, setLogs] = useState<DesktopAgentLogEntry[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -116,7 +110,6 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
   const pausedRef = useRef(false);
   const resumeDelayRef = useRef(resumeDelaySec);
   const engineModeRef = useRef(engineMode);
-  const stepLimitRef = useRef(stepLimit);
   const screenSizeRef = useRef(screenSize);
   const captureResolverRef = useRef<
     | ((frame: {
@@ -142,10 +135,6 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
   useEffect(() => {
     engineModeRef.current = engineMode;
   }, [engineMode]);
-
-  useEffect(() => {
-    stepLimitRef.current = stepLimit;
-  }, [stepLimit]);
 
   useEffect(() => {
     screenSizeRef.current = screenSize;
@@ -444,6 +433,71 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
     return false;
   }, []);
 
+  const sendAgentStatus = useCallback(
+    (text: string, state: 'idle' | 'working' | 'paused' | 'done' | 'error' = 'working') => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'status', text, state }));
+        } catch {
+          // Ignore send status error
+        }
+      }
+    },
+    []
+  );
+
+  const announceDoneVoice = useCallback(async () => {
+    const phrase = 'Bitti Efendim!';
+    sendAgentStatus(phrase, 'done');
+
+    let audioBase64 = '';
+    try {
+      const resp = await fetch('/api/pc-control/speak', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: phrase }),
+      });
+      const raw = await resp.text();
+      if (resp.ok && raw) {
+        const parsed = JSON.parse(raw) as { audioBase64?: string | null };
+        if (parsed.audioBase64) audioBase64 = parsed.audioBase64;
+      }
+    } catch {
+      // Ignore TTS fetch error and fall back to local speech
+    }
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(JSON.stringify({ type: 'speak', text: phrase, audioBase64 }));
+        return;
+      } catch {
+        // Fallback to browser audio below
+      }
+    }
+
+    if (audioBase64) {
+      try {
+        const audio = new Audio(`data:audio/wav;base64,${audioBase64}`);
+        await audio.play();
+        return;
+      } catch {
+        // Fallback to speechSynthesis
+      }
+    }
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        const utter = new SpeechSynthesisUtterance(phrase);
+        utter.lang = 'tr-TR';
+        utter.rate = 1;
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(utter);
+      } catch {
+        // Ignore speechSynthesis errors
+      }
+    }
+  }, [sendAgentStatus]);
+
   const startMission = useCallback(
     async (overrideInstruction?: string) => {
       const instruction = (overrideInstruction ?? commandInput).trim();
@@ -462,13 +516,11 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
       pausedRef.current = false;
       setStepCount(0);
       setUnderstoodGoal(null);
-      setChecklist([]);
       setLogs([]);
       setMobilePane('screen');
 
       const token = ++runTokenRef.current;
       const history: string[] = [];
-      let localChecklist: DesktopChecklistItem[] = [];
       let executedActionsCount = 0;
       let verifyNextTurn = false;
       let lastActionSig = '';
@@ -479,10 +531,10 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
         title: 'Görev başlatıldı',
         detail: instruction,
       });
+      sendAgentStatus('Ekran inceleniyor...', 'working');
 
       try {
-        const limit = stepLimitRef.current;
-        for (let turn = 1; turn <= limit; turn += 1) {
+        for (let turn = 1; turn <= DEFAULT_STEP_LIMIT; turn += 1) {
           const canContinue = await waitIfPausedOrOwner(token);
           if (!canContinue || runTokenRef.current !== token) return;
 
@@ -492,51 +544,80 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
 
           const stuckHint =
             repeatCount >= 2
-              ? `Son ${repeatCount + 1} hamle benzer koordinat/eylemde takıldı. Mutlaka farklı bir kısayol (Win, Alt+Tab, Ctrl+L, Tab, Enter veya kaydırma) kullan.`
+              ? `Son ${repeatCount + 1} hamle benzer noktada tekrarlandı. Fare ile ekrandaki farklı bir simge/butona tıkla veya sayfayı kaydır.`
               : undefined;
 
-          const resp = await fetch('/api/pc-control/step', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              instruction,
-              screenshotBase64: shot.imageBase64,
-              screenWidth: shot.width,
-              screenHeight: shot.height,
-              cursorX: shot.cursorX,
-              cursorY: shot.cursorY,
-              executedSteps: executedActionsCount,
-              verifyCompletion: verifyNextTurn,
-              currentChecklist: localChecklist,
-              stuckHint,
-              history: history.slice(-14),
-              engineMode: engineModeRef.current,
-            }),
-          });
-
-          const data = (await resp.json()) as {
+          type StepResponsePayload = {
             actions?: DesktopAction[];
             action?: DesktopAction;
             understoodGoal?: string;
             observation?: string;
             thought?: string;
-            checklist?: DesktopChecklistItem[];
             needsVerificationPass?: boolean;
             engine?: string;
             latencyMs?: number;
             error?: string;
           };
 
+          let data: StepResponsePayload | null = null;
+          let lastStepErr = 'Sunucu yanıtı alınamadı.';
+
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (runTokenRef.current !== token) return;
+            try {
+              const resp = await fetch('/api/pc-control/step', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  instruction,
+                  screenshotBase64: shot.imageBase64,
+                  screenWidth: shot.width,
+                  screenHeight: shot.height,
+                  cursorX: shot.cursorX,
+                  cursorY: shot.cursorY,
+                  executedSteps: executedActionsCount,
+                  verifyCompletion: verifyNextTurn,
+                  stuckHint,
+                  history: history.slice(-14),
+                  engineMode: engineModeRef.current,
+                }),
+              });
+
+              const rawBody = await resp.text();
+              let parsedBody: StepResponsePayload | null = null;
+              try {
+                parsedBody = JSON.parse(rawBody) as StepResponsePayload;
+              } catch {
+                parsedBody = null;
+              }
+
+              if (resp.ok && parsedBody) {
+                data = parsedBody;
+                break;
+              }
+
+              lastStepErr =
+                parsedBody?.error ||
+                (resp.status >= 500
+                  ? 'Sunucu yanıtı gecikti, yeniden deneniyor.'
+                  : `Sunucu hatası (${resp.status})`);
+            } catch (fetchErr) {
+              lastStepErr =
+                fetchErr instanceof Error ? fetchErr.message : 'Ağ bağlantısı kesildi.';
+            }
+
+            if (attempt < 2) {
+              sendAgentStatus('Bağlantı yenileniyor...', 'working');
+              await sleep(1100);
+            }
+          }
+
           if (runTokenRef.current !== token) return;
-          if (!resp.ok) {
-            throw new Error(data.error || 'Gemini eylem planı oluşturulamadı.');
+          if (!data) {
+            throw new Error(lastStepErr);
           }
 
           if (data.understoodGoal) setUnderstoodGoal(data.understoodGoal);
-          if (Array.isArray(data.checklist) && data.checklist.length > 0) {
-            localChecklist = data.checklist;
-            setChecklist(data.checklist);
-          }
 
           if (data.observation || data.thought) {
             appendLog({
@@ -545,16 +626,20 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
               detail: data.thought,
               meta: `${data.engine ?? 'gemini'} · ${data.latencyMs ?? 0} ms`,
             });
+            if (data.thought) {
+              sendAgentStatus(data.thought, 'working');
+            }
           }
 
           if (data.needsVerificationPass) {
             verifyNextTurn = true;
+            sendAgentStatus('Son kontrol yapılıyor...', 'working');
             appendLog({
               kind: 'verify',
               title: 'Tamamlanma doğrulanıyor',
-              detail: 'Tüm aşamalar bitmiş görünüyor — yeni ekran karesiyle son kontrol yapılıyor.',
+              detail: 'İş bitmiş görünüyor — yeni ekran karesiyle son kontrol yapılıyor.',
             });
-            await sleep(700);
+            await sleep(650);
             continue;
           }
 
@@ -570,18 +655,18 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
 
           // Confirmed final completion ONLY after fresh-screen verifyNextTurn pass
           if (actions.length === 1 && actions[0].type === 'done' && verifyNextTurn) {
-            setChecklist((prev) => prev.map((c) => ({ ...c, status: 'done' })));
             setLastPointer(null);
             setRunStatus('done');
             appendLog({
               kind: 'done',
-              title: 'Görev eksiksiz tamamlandı',
+              title: 'Bitti Efendim!',
               detail: actions[0].evidence || actions[0].reason,
             });
+            void announceDoneVoice();
             return;
           }
 
-          // Reset verification flag if agent returned real recovery/continuation actions
+          // Reset verification flag if agent returned continuation actions
           verifyNextTurn = false;
 
           for (const action of actions) {
@@ -600,6 +685,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
               repeatCount = 0;
             }
 
+            sendAgentStatus(action.reason || 'İşlem uygulanıyor...', 'working');
             const execResult = await executeMainPcAction(action);
             if (runTokenRef.current !== token) return;
 
@@ -607,7 +693,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
               appendLog({
                 kind: 'owner',
                 title: 'Hamle ertelendi (kullanıcı aktif)',
-                detail: 'Kontrol sana bırakıldı; boşta kalınca taze ekran karesiyle devam edecek.',
+                detail: 'Kontrol sana bırakıldı; boşta kalınca taze ekranla devam edecek.',
               });
               break;
             }
@@ -624,7 +710,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             });
 
             if (action.type !== 'wait') {
-              await sleep(220);
+              await sleep(180);
             }
           }
         }
@@ -633,10 +719,11 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
           setLastPointer(null);
           setRunStatus('paused');
           pausedRef.current = true;
+          sendAgentStatus('Duraklatıldı — Devam Et bekleniyor', 'paused');
           appendLog({
             kind: 'verify',
-            title: 'Adım sınırı doldu — görev henüz bitirilmedi',
-            detail: `Erken kapatma yapılmadı. İsterseniz adım limitini artırıp "Devam Et" butonuna basın.`,
+            title: 'Uzun süreli görev duraklatıldı',
+            detail: 'Devam etmek için "Devam Et" butonuna basabilirsin.',
           });
         }
       } catch (err) {
@@ -644,6 +731,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
         const msg = err instanceof Error ? err.message : 'Görev sırasında hata oluştu.';
         setRunStatus('error');
         setLastPointer(null);
+        sendAgentStatus('Hata oluştu', 'error');
         appendLog({
           kind: 'error',
           title: 'Görev durduruldu',
@@ -652,11 +740,13 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
       }
     },
     [
+      announceDoneVoice,
       appendLog,
       captureMainPcScreen,
       commandInput,
       executeMainPcAction,
       mode,
+      sendAgentStatus,
       waitIfPausedOrOwner,
     ]
   );
@@ -782,25 +872,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                     : 'text-[#9AA0A6] hover:text-white'
                 }`}
               >
-                {sec}s
-              </button>
-            ))}
-          </div>
-
-          <div className="hidden items-center gap-1 rounded-lg border border-white/[0.08] bg-[#1E1F20] px-2 py-1 text-xs text-[#C4C7C5] xl:inline-flex">
-            <span className="whitespace-nowrap">Adım:</span>
-            {STEP_LIMIT_OPTIONS.map((lim) => (
-              <button
-                key={lim}
-                type="button"
-                onClick={() => setStepLimit(lim)}
-                className={`rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors ${
-                  stepLimit === lim
-                    ? 'bg-[#A8C7FA]/20 text-[#A8C7FA]'
-                    : 'text-[#9AA0A6] hover:text-white'
-                }`}
-              >
-                {lim}
+                {sec === 0 ? 'Kesintisiz' : `${sec}s`}
               </button>
             ))}
           </div>
@@ -837,7 +909,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
               mobilePane === 'console' ? 'bg-[#A8C7FA] text-[#131314]' : 'text-[#C4C7C5]'
             }`}
           >
-            Görev & Kontrol Listesi
+            Görev & Canlı Akış
           </button>
         </div>
       </div>
@@ -1033,7 +1105,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums text-[#9AA0A6]">
-                    Adım {stepCount}/{stepLimit}
+                    Hamle {stepCount}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="text-[#9AA0A6]">Türkçe Q</span>
@@ -1107,50 +1179,23 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
           } min-h-0 flex-col border-l border-white/[0.08] bg-[#17181A]`}
         >
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
-            {/* Understood Goal + Live Phase Checklist */}
-            {understoodGoal || checklist.length > 0 ? (
+            {/* Active Autonomous Goal */}
+            {understoodGoal ? (
               <div className="rounded-xl border border-white/[0.1] bg-[#1E1F20] p-3.5">
                 <div className="flex items-center justify-between gap-2 text-xs text-[#A8C7FA]">
-                  <span className="font-semibold">Planlanan Hedef</span>
+                  <span className="font-semibold">Aktif Görev</span>
                   <span className="font-mono tabular-nums text-[#9AA0A6]">
-                    {checklist.filter((c) => c.status === 'done').length}/{checklist.length}
+                    Hamle {stepCount}
                   </span>
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-white">{understoodGoal}</p>
-
-                {checklist.length > 0 && (
-                  <ul className="mt-3 space-y-2 border-t border-white/[0.06] pt-2.5">
-                    {checklist.map((item) => (
-                      <li key={item.id} className="flex items-start gap-2 text-xs">
-                        {item.status === 'done' ? (
-                          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                        ) : item.status === 'in_progress' ? (
-                          <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[#A8C7FA]" />
-                        ) : (
-                          <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#686C70]" />
-                        )}
-                        <span
-                          className={
-                            item.status === 'done'
-                              ? 'text-[#9AA0A6] line-through'
-                              : item.status === 'in_progress'
-                                ? 'font-medium text-white'
-                                : 'text-[#C4C7C5]'
-                          }
-                        >
-                          {item.label}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
               </div>
             ) : (
               <div className="rounded-xl border border-white/[0.08] bg-[#1E1F20] p-3.5">
                 <p className="text-xs font-semibold text-white">Hazır Komutlar</p>
                 <p className="mt-1 text-xs leading-relaxed text-[#9AA0A6]">
-                  Yapay zeka tüm kontrol listesi bitmeden durmaz; bitirdiği an yeni ekran
-                  görüntüsüyle ikinci kez doğrulama yapar.
+                  Yapay zeka nasıl yapacağını kendi belirler, fareyi gerçekçi biçimde ilerleterek
+                  işi tamamlar ve bitince sesli olarak &ldquo;Bitti Efendim!&rdquo; der.
                 </p>
                 <div className="mt-3 space-y-1.5">
                   {QUICK_COMMANDS.map((cmd) => (

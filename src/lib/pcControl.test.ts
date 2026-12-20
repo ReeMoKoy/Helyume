@@ -122,36 +122,20 @@ test('sanitizeDesktopActions and shouldConfirmDone prevent premature stopping wi
     { canFinishNow: false, needsVerificationPass: false }
   );
 
-  // Incomplete checklist cannot finish
-  assert.deepEqual(
-    shouldConfirmDone({
-      executedSteps: 3,
-      checklistCount: 3,
-      completedChecklistCount: 2,
-      verifyCompletion: true,
-      actions: [{ type: 'done', reason: 'Tamamlandı' }],
-    }),
-    { canFinishNow: false, needsVerificationPass: false }
-  );
-
   // First completion trigger requires fresh-screen verify pass
   assert.deepEqual(
     shouldConfirmDone({
       executedSteps: 4,
-      checklistCount: 2,
-      completedChecklistCount: 2,
       verifyCompletion: false,
       actions: [{ type: 'done', reason: 'Tamamlandı' }],
     }),
     { canFinishNow: false, needsVerificationPass: true }
   );
 
-  // Confirmed only when verifyCompletion=true and checklist complete
+  // Confirmed only when verifyCompletion=true
   assert.deepEqual(
     shouldConfirmDone({
       executedSteps: 4,
-      checklistCount: 2,
-      completedChecklistCount: 2,
       verifyCompletion: true,
       actions: [{ type: 'done', reason: 'Tamamlandı', evidence: 'Sayfa yüklendi' }],
     }),
@@ -176,23 +160,27 @@ test('owner arbitrator yields immediately on input and releases after delay', ()
   assert.equal(released.resumeAtMs, null);
 });
 
-test('generated Python v4.0 agent and 1-click Windows .bat bridge enforce DPI awareness, UTF-16 Turkish Q, and security', () => {
-  const script = generateDesktopAgentPythonScript(4);
+test('generated Python v5.0 agent enforces DPI awareness, UTF-16 Turkish Q, circular HUD, smooth mouse, and voice notification', () => {
+  const script = generateDesktopAgentPythonScript(0);
   assert.ok(script.includes('HOST = "127.0.0.1"'));
   assert.ok(script.includes('PAIRING_TOKEN = secrets.token_hex(6)'));
   assert.ok(script.includes('SetProcessDpiAwareness(2)'));
   assert.ok(script.includes('utf-16-le'));
   assert.ok(script.includes('KEYBOARD_LAYOUT = "tr-q"'));
   assert.ok(script.includes('KEYEVENTF_UNICODE'));
-  assert.ok(script.includes('1440, 810'));
+  assert.ok(script.includes('1280, 720'));
   assert.ok(script.includes('ai_acting_until'));
+  assert.ok(script.includes('HelyumeOverlay'));
+  assert.ok(script.includes('speak_turkish_async'));
+  assert.ok(script.includes('Bitti Efendim!'));
+  assert.ok(script.includes('easeOutQuad'));
   assert.ok(script.includes('async def handler(ws, _path=None):'));
   assert.ok(
     script.indexOf('global RESUME_DELAY_SEC') <
       script.indexOf('"resumeDelaySec": RESUME_DELAY_SEC')
   );
 
-  const bat = generateWindowsOneClickBat(2.5);
+  const bat = generateWindowsOneClickBat(0);
   assert.ok(bat.includes('@echo off'));
   assert.ok(bat.includes('websockets pyautogui pynput mss pillow'));
   assert.ok(bat.includes('FromBase64String'));

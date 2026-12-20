@@ -19,6 +19,7 @@ import {
   planNextDesktopActions,
   runHelyumeLiveTurn,
   runHelyumeResearchStream,
+  synthesizeDesktopSpeechWav,
 } from './server/gemini.ts';
 import type { DesktopChecklistItem, PcEngineMode } from './src/lib/pcControl.ts';
 import {
@@ -133,6 +134,20 @@ async function startServer() {
     } catch (error) {
       res.status(500).json({ error: formatFriendlyApiError(error) });
     }
+  });
+
+  app.post('/api/pc-control/speak', async (req: Request, res: Response) => {
+    const body = req.body as { text?: unknown };
+    const text =
+      typeof body?.text === 'string' && body.text.trim().length > 0
+        ? body.text.trim().slice(0, 140)
+        : 'Bitti Efendim!';
+    const audioBase64 = await synthesizeDesktopSpeechWav(text);
+    res.json({
+      text,
+      audioBase64,
+      mimeType: 'audio/wav',
+    });
   });
 
   app.post('/api/chat', async (req: Request, res: Response) => {
