@@ -123,7 +123,7 @@ function getPcAiClient(): GoogleGenAI {
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 11000,
+      timeout: 20000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -989,17 +989,17 @@ export async function planNextDesktopActions(params: {
     {
       model: presetSettings.primaryModel,
       thinkingLevel: presetSettings.primaryThinking,
-      timeoutMs: Math.min(12500, presetSettings.timeoutMs),
+      timeoutMs: Math.max(12000, presetSettings.timeoutMs),
     },
     {
       model: presetSettings.fallbackModel,
       thinkingLevel: presetSettings.fallbackThinking,
-      timeoutMs: 10000,
+      timeoutMs: 12000,
     },
     {
       model: FALLBACK_LITE_MODEL,
       thinkingLevel: 'minimal' as const,
-      timeoutMs: 8500,
+      timeoutMs: 12000,
     },
   ]);
 
@@ -1007,49 +1007,52 @@ export async function planNextDesktopActions(params: {
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
     if (i > 0) {
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 250));
     }
     try {
       const interaction = await withTimeout(
-        ai.interactions.create({
-          model: candidate.model,
-          system_instruction: systemInstruction,
-          generation_config: {
-            thinking_level: candidate.thinkingLevel,
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: responseSchema,
-          },
-          store: false,
-          input: [
-            {
-              type: 'image',
-              mime_type: 'image/jpeg',
-              data: base64,
+        ai.interactions.create(
+          {
+            model: candidate.model,
+            system_instruction: systemInstruction,
+            generation_config: {
+              thinking_level: candidate.thinkingLevel,
             },
-            {
+            response_format: {
               type: 'text',
-              text: [
-                `Görev: ${cleaned}`,
-                `Ekran: ${params.screenWidth}x${params.screenHeight} · Yapılan Hamle: ${executedSteps} · Mod: ${presetSettings.label}`,
-                openWindowsText,
-                scanMemorySection,
-                cursorText,
-                diffText,
-                scratchpadText,
-                historyText,
-                stuckNotice,
-                verifyNotice,
-                'Cetvelli canlı ekranı incele, hafıza notunu güncelle ve sıradaki 1-2 fare/klavye hamlesini JSON döndür.',
-              ]
-                .filter(Boolean)
-                .join('\n\n'),
+              mime_type: 'application/json',
+              schema: responseSchema,
             },
-          ],
-        }),
-        candidate.timeoutMs,
+            store: false,
+            input: [
+              {
+                type: 'image',
+                mime_type: 'image/jpeg',
+                data: base64,
+              },
+              {
+                type: 'text',
+                text: [
+                  `Görev: ${cleaned}`,
+                  `Ekran: ${params.screenWidth}x${params.screenHeight} · Yapılan Hamle: ${executedSteps} · Mod: ${presetSettings.label}`,
+                  openWindowsText,
+                  scanMemorySection,
+                  cursorText,
+                  diffText,
+                  scratchpadText,
+                  historyText,
+                  stuckNotice,
+                  verifyNotice,
+                  'Cetvelli canlı ekranı incele, hafıza notunu güncelle ve sıradaki 1-2 fare/klavye hamlesini JSON döndür.',
+                ]
+                  .filter(Boolean)
+                  .join('\n\n'),
+              },
+            ],
+          },
+          { maxRetries: 0, timeout: candidate.timeoutMs }
+        ),
+        candidate.timeoutMs + 1000,
         `${candidate.model} yanıt süresi aşıldı`
       );
 
@@ -1202,7 +1205,7 @@ export async function planPcDeepScanStep(params: {
     '  * `inspectedStationLabel` alanına o binanın adını yaz.',
     '  * `speechText` içine kısa doğal Türkçe özet yaz: örn. "Fırına baktım, ekmek ve kurabiye kaydedildi."',
     '- Henüz incelenmemiş görünür bir oyun binası varsa `click(x, y)` döndür.',
-    '- Tüm `unvisitedWindows` açılıp tarandıysa ve incelenecek yeni oyun binası kalmadıysa `done: true`, `nextAction: null`, `speechText: "Tarama tamamlandı Efendim!"` döndür.',
+    '- Tüm `unvisitedWindows` açılıp tarandıysa ve incelenecek yeni oyun binası kalmadıysa `done: true` ver (bu durumda `nextAction` alanını gönderme) ve `speechText: "Tarama tamamlandı Efendim!"` döndür.',
     '- Sağ-alt köşedeki dönen pikselli dünya Helyume göstergesinin üzerine tıklama.',
   ].join('\n');
 
@@ -1254,21 +1257,25 @@ export async function planPcDeepScanStep(params: {
     required: ['observation', 'speechText', 'detections', 'done'],
   };
 
+  // Cap scan thinking level so multi-turn live scan responds quickly without timing out
+  const scanPrimaryThinking: 'minimal' | 'low' | 'medium' =
+    preset === 'max' ? 'medium' : preset === 'plan' ? 'low' : 'minimal';
+
   const candidates = buildOrderedPcCandidates([
     {
       model: presetSettings.primaryModel,
-      thinkingLevel: presetSettings.primaryThinking,
-      timeoutMs: Math.min(12500, presetSettings.timeoutMs),
+      thinkingLevel: scanPrimaryThinking,
+      timeoutMs: preset === 'max' ? 16000 : 13000,
     },
     {
       model: presetSettings.fallbackModel,
-      thinkingLevel: presetSettings.fallbackThinking,
-      timeoutMs: 10000,
+      thinkingLevel: 'low' as const,
+      timeoutMs: 12000,
     },
     {
       model: FALLBACK_LITE_MODEL,
       thinkingLevel: 'minimal' as const,
-      timeoutMs: 8500,
+      timeoutMs: 12000,
     },
   ]);
 
@@ -1276,51 +1283,54 @@ export async function planPcDeepScanStep(params: {
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
     if (i > 0) {
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 250));
     }
     try {
       const interaction = await withTimeout(
-        ai.interactions.create({
-          model: candidate.model,
-          system_instruction: systemInstruction,
-          generation_config: {
-            thinking_level: candidate.thinkingLevel,
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: responseSchema,
-          },
-          store: false,
-          input: [
-            {
-              type: 'image',
-              mime_type: 'image/jpeg',
-              data: base64,
+        ai.interactions.create(
+          {
+            model: candidate.model,
+            system_instruction: systemInstruction,
+            generation_config: {
+              thinking_level: candidate.thinkingLevel,
             },
-            {
+            response_format: {
               type: 'text',
-              text: [
-                `Tarama Turu: ${turn} · Ekran: ${params.screenWidth}x${params.screenHeight}`,
-                openWinText,
-                visitedWinList.length > 0
-                  ? `Zaten Odaklanılıp Taranan Pencereler: ${visitedWinList.join(', ')}`
-                  : '',
-                unvisitedWindows.length > 0
-                  ? `Henüz Açılıp İncelenmemiş Açık Pencereler: ${unvisitedWindows.join(', ')}`
-                  : 'Tüm açık pencereler ziyaret edildi.',
-                existingSummary ? `Şu Ana Kadar Kaydedilenler:\n${existingSummary}` : 'İlk tarama turu.',
-                inspectedList.length > 0
-                  ? `Zaten İncelenmiş Oyun Birimleri (tekrar tıklama): ${inspectedList.join(', ')}`
-                  : '',
-                'Şu an ekranda görünen her pencere/uygulama/alanı `detections` ile pikselleştirip etiketle; henüz açılmamış uygulama varsa `focus_window` veya `click` ile aç.',
-              ]
-                .filter(Boolean)
-                .join('\n\n'),
+              mime_type: 'application/json',
+              schema: responseSchema,
             },
-          ],
-        }),
-        candidate.timeoutMs,
+            store: false,
+            input: [
+              {
+                type: 'image',
+                mime_type: 'image/jpeg',
+                data: base64,
+              },
+              {
+                type: 'text',
+                text: [
+                  `Tarama Turu: ${turn} · Ekran: ${params.screenWidth}x${params.screenHeight}`,
+                  openWinText,
+                  visitedWinList.length > 0
+                    ? `Zaten Odaklanılıp Taranan Pencereler: ${visitedWinList.join(', ')}`
+                    : '',
+                  unvisitedWindows.length > 0
+                    ? `Henüz Açılıp İncelenmemiş Açık Pencereler: ${unvisitedWindows.join(', ')}`
+                    : 'Tüm açık pencereler ziyaret edildi.',
+                  existingSummary ? `Şu Ana Kadar Kaydedilenler:\n${existingSummary}` : 'İlk tarama turu.',
+                  inspectedList.length > 0
+                    ? `Zaten İncelenmiş Oyun Birimleri (tekrar tıklama): ${inspectedList.join(', ')}`
+                    : '',
+                  'Şu an ekranda görünen her pencere/uygulama/alanı `detections` ile pikselleştirip etiketle; henüz açılmamış uygulama varsa `focus_window` veya `click` ile aç.',
+                ]
+                  .filter(Boolean)
+                  .join('\n\n'),
+              },
+            ],
+          },
+          { maxRetries: 0, timeout: candidate.timeoutMs }
+        ),
+        candidate.timeoutMs + 1000,
         `${candidate.model} tarama yanıtı gecikti`
       );
 

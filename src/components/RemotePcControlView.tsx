@@ -775,7 +775,7 @@ export function RemotePcControlView({
         let data: ScanResponsePayload | null = null;
         let lastScanErr = 'Tarama sunucu yanıtı alınamadı.';
 
-        for (let attempt = 0; attempt < 3; attempt += 1) {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
           if (runTokenRef.current !== token) return;
           try {
             const resp = await fetch('/api/pc-control/scan', {
@@ -813,24 +813,30 @@ export function RemotePcControlView({
               (resp.status >= 500
                 ? 'Sunucu yanıtı gecikti, otomatik yeniden deneniyor.'
                 : `Tarama hatası (${resp.status})`);
-            const shouldRetry =
-              resp.status >= 500 ||
+            const isRateLimit =
               resp.status === 429 ||
               lastScanErr.includes('429') ||
-              lastScanErr.includes('503') ||
-              lastScanErr.includes('yoğunluk') ||
-              lastScanErr.includes('aşıldı');
+              lastScanErr.includes('sınır');
+            const shouldRetry =
+              !isRateLimit &&
+              (resp.status >= 500 ||
+                lastScanErr.includes('503') ||
+                lastScanErr.includes('yoğunluk') ||
+                lastScanErr.includes('aşıldı'));
             if (!shouldRetry) {
               throw new Error(lastScanErr);
             }
           } catch (fetchErr) {
             lastScanErr =
               fetchErr instanceof Error ? fetchErr.message : 'Tarama ağ bağlantısı kesildi.';
+            if (lastScanErr.includes('429') || lastScanErr.includes('sınır')) {
+              throw new Error(lastScanErr);
+            }
           }
 
-          if (attempt < 2) {
+          if (attempt === 0) {
             sendAgentStatus('Tarama bağlantısı yenileniyor...', 'scanning');
-            await sleep(1200 * (attempt + 1));
+            await sleep(900);
           }
         }
 
