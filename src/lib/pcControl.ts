@@ -73,7 +73,7 @@ export interface PcScanProfile {
 }
 
 export const PC_SCAN_STORAGE_KEY = 'rj_helyume_pc_scan_v1';
-export const DESKTOP_AGENT_VERSION = '5.3';
+export const DESKTOP_AGENT_VERSION = '5.4';
 export const DEFAULT_AGENT_WS_URL = 'ws://127.0.0.1:8765';
 export const DEFAULT_OWNER_RESUME_DELAY_SEC = 0;
 export const DELAY_OPTIONS = [0, 2, 4] as const;
@@ -991,22 +991,46 @@ def _speech_worker():
                     print("WAV ses çalma hatası:", exc)
 
             if IS_WINDOWS:
-                safe_txt = (text or "Bitti Efendim!").replace("'", " ")
+                txt_b64 = base64.b64encode((text or "Bitti Efendim!").encode("utf-8")).decode("ascii")
                 ps_cmd = (
-                    "Add-Type -AssemblyName System.Speech; "
-                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                    "$s.Rate = 1; "
-                    f"$s.Speak('{safe_txt}');"
+                    f"$txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{txt_b64}')); "
+                    "$spoken = $false; "
+                    "try { "
+                    "  Add-Type -AssemblyName System.Speech; "
+                    "  $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    "  $trVoice = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and ($_.VoiceInfo.Culture.Name -like 'tr*') } | Select-Object -First 1; "
+                    "  if ($trVoice) { $s.SelectVoice($trVoice.VoiceInfo.Name); $s.Rate = 0; $s.Speak($txt); $spoken = $true; } "
+                    "} catch {} "
+                    "if (-not $spoken) { "
+                    "  try { "
+                    "    Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+                    "    $null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]; "
+                    "    $ws = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer; "
+                    "    $trOneCore = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language -like 'tr*' } | Select-Object -First 1; "
+                    "    if ($trOneCore) { "
+                    "      $ws.Voice = $trOneCore; "
+                    "      $op = $ws.SynthesizeTextToStreamAsync($txt); "
+                    "      $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod })[0]; "
+                    "      $stream = $asTask.MakeGenericMethod([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]).Invoke($null, @($op)).GetAwaiter().GetResult(); "
+                    "      $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream); "
+                    "      $player = New-Object System.Media.SoundPlayer($netStream); "
+                    "      $player.PlaySync(); "
+                    "      $spoken = $true; "
+                    "    } "
+                    "  } catch {} "
+                    "} "
+                    "if ($spoken) { exit 0 } else { exit 2 }"
                 )
                 try:
                     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    subprocess.run(
+                    res = subprocess.run(
                         ["powershell", "-NoProfile", "-Command", ps_cmd],
-                        timeout=8,
+                        timeout=10,
                         creationflags=creation_flags,
                         check=False,
                     )
-                    continue
+                    if res.returncode == 0:
+                        continue
                 except Exception:
                     pass
             if IS_WINDOWS and HAS_WINSOUND:

@@ -25,6 +25,7 @@ import {
   resolvePcPresetSettings,
   resolveThinkingPreset,
 } from './models.ts';
+import { normalizeTurkishSpeechText, pickTurkishSpeechVoice } from './speech.ts';
 import { POST as pcControlStepPost } from '../../api/pc-control/step.ts';
 import { POST as pcControlScanPost } from '../../api/pc-control/scan.ts';
 
@@ -193,9 +194,9 @@ test('owner arbitrator yields immediately on input and releases after delay', ()
   assert.equal(released.resumeAtMs, null);
 });
 
-test('generated Python v5.3 agent enforces rotating pixel globe HUD, green click-through scan FX, EnumWindows + own-PID filter, focus_window, queued voice, and Win32 Turkish Q', () => {
+test('generated Python v5.4 agent enforces rotating pixel globe HUD, green click-through scan FX, EnumWindows + own-PID filter, focus_window, strict Turkish-only voice, and Win32 Turkish Q', () => {
   const script = generateDesktopAgentPythonScript(0);
-  assert.ok(script.includes('AGENT_VERSION = "5.3"'));
+  assert.ok(script.includes('AGENT_VERSION = "5.4"'));
   assert.ok(script.includes('HOST = "127.0.0.1"'));
   assert.ok(script.includes('PAIRING_TOKEN = secrets.token_hex(6)'));
   assert.ok(script.includes('SetProcessDpiAwareness(2)'));
@@ -223,6 +224,9 @@ test('generated Python v5.3 agent enforces rotating pixel globe HUD, green click
   assert.ok(script.includes('0x80000 | 0x20'));
   assert.ok(script.includes('SPEECH_QUEUE'));
   assert.ok(script.includes('speak_turkish_async'));
+  assert.ok(script.includes("Culture.Name -like 'tr*'"));
+  assert.ok(script.includes("Language -like 'tr*'"));
+  assert.ok(script.includes('FromBase64String'));
   assert.ok(script.includes('Bitti Efendim!'));
   assert.ok(script.includes('easeOutQuad'));
   assert.ok(script.includes('async def handler(ws, _path=None):'));
@@ -350,4 +354,29 @@ test('RJ-Helyume Control model and Default/Plan/Max presets resolve correctly', 
   assert.equal(resolvePcPresetSettings('default').primaryThinking, 'low');
   assert.equal(resolvePcPresetSettings('plan').primaryThinking, 'medium');
   assert.equal(resolvePcPresetSettings('max').primaryThinking, 'high');
+});
+
+test('normalizeTurkishSpeechText and pickTurkishSpeechVoice enforce native Turkish voice', () => {
+  assert.equal(
+    normalizeTurkishSpeechText('PC’de Fırın → Kurabiye (%100) v5.4 OK'),
+    'bilgisayarda Fırın , Kurabiye (yüzde 100) sürüm 5 nokta 4 tamam'
+  );
+
+  // Must NEVER pick English voices
+  assert.equal(
+    pickTurkishSpeechVoice([
+      { name: 'Microsoft David Desktop', lang: 'en-US' },
+      { name: 'Microsoft Zira Desktop', lang: 'en-US' },
+      { name: 'Google US English', lang: 'en-US' },
+    ]),
+    null
+  );
+
+  // Must prefer Turkish voices
+  const picked = pickTurkishSpeechVoice([
+    { name: 'Microsoft David Desktop', lang: 'en-US' },
+    { name: 'Microsoft Tolga - Turkish (Turkey)', lang: 'tr-TR' },
+    { name: 'Google Türkçe', lang: 'tr-TR' },
+  ]);
+  assert.equal(picked?.name, 'Google Türkçe');
 });

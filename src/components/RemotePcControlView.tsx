@@ -43,6 +43,7 @@ import {
   type PcScanDetection,
   type PcScanProfile,
 } from '../lib/pcControl';
+import { normalizeTurkishSpeechText, speakTurkishInBrowser } from '../lib/speech';
 import { PixelGlobeIcon } from './PixelGlobeIcon';
 import { ThinkingPresetSelector } from './ThinkingPresetSelector';
 
@@ -602,6 +603,7 @@ export function RemotePcControlView({
       statusState: 'idle' | 'working' | 'scanning' | 'paused' | 'done' | 'error' = 'done',
       interrupt = false
     ) => {
+      const normalizedPhrase = normalizeTurkishSpeechText(phrase, 140) || 'Bitti Efendim!';
       sendAgentStatus(phrase, statusState);
 
       let audioBase64 = '';
@@ -609,7 +611,7 @@ export function RemotePcControlView({
         const resp = await fetch('/api/pc-control/speak', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: phrase }),
+          body: JSON.stringify({ text: normalizedPhrase }),
         });
         const raw = await resp.text();
         if (resp.ok && raw) {
@@ -617,7 +619,7 @@ export function RemotePcControlView({
           if (parsed.audioBase64) audioBase64 = parsed.audioBase64;
         }
       } catch {
-        // Ignore TTS fetch error and fall back to local speech
+        // Ignore TTS fetch error and fall back to strict Turkish local speech
       }
 
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -625,7 +627,7 @@ export function RemotePcControlView({
           wsRef.current.send(
             JSON.stringify({
               type: 'speak',
-              text: phrase,
+              text: normalizedPhrase,
               audioBase64,
               state: statusState,
               interrupt,
@@ -643,21 +645,11 @@ export function RemotePcControlView({
           await audio.play();
           return;
         } catch {
-          // Fallback to speechSynthesis
+          // Fallback to strict Turkish speechSynthesis
         }
       }
 
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        try {
-          const utter = new SpeechSynthesisUtterance(phrase);
-          utter.lang = 'tr-TR';
-          utter.rate = 1;
-          window.speechSynthesis.cancel();
-          window.speechSynthesis.speak(utter);
-        } catch {
-          // Ignore speechSynthesis errors
-        }
-      }
+      speakTurkishInBrowser(normalizedPhrase, { rate: 1 });
     },
     [sendAgentStatus]
   );

@@ -32,6 +32,7 @@ import {
   type PcScanDetection,
   type PcScanProfile,
 } from '../src/lib/pcControl.ts';
+import { normalizeTurkishSpeechText } from '../src/lib/speech.ts';
 
 const FALLBACK_FLASH_MODEL = 'gemini-3-flash-preview';
 const FALLBACK_LITE_PREVIEW_MODEL = 'gemini-3.1-flash-lite-preview';
@@ -169,54 +170,127 @@ function getAudioAiClient(): GoogleGenAI {
   return ai;
 }
 
+function ensureWavBase64(base64Data: string, mimeType?: string): string {
+  const raw = Buffer.from(base64Data, 'base64');
+  if (raw.length >= 12 && raw.subarray(0, 4).toString('ascii') === 'RIFF') {
+    return base64Data;
+  }
+  const rateMatch = mimeType?.match(/rate=(\d+)/i);
+  const sampleRate = rateMatch ? Math.max(8000, Math.min(48000, Number(rateMatch[1]))) : 24000;
+  const channels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const blockAlign = (channels * bitsPerSample) / 8;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + raw.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(raw.length, 40);
+  return Buffer.concat([header, raw]).toString('base64');
+}
+
+function setCachedSpeech(key: string, wavBase64: string): void {
+  if (cachedSpeechWav.size >= 120) {
+    const oldest = cachedSpeechWav.keys().next().value;
+    if (oldest) cachedSpeechWav.delete(oldest);
+  }
+  cachedSpeechWav.set(key, wavBase64);
+}
+
+const TURKISH_TTS_STYLE =
+  'Ana dili Türkçe olan, doğal İstanbul Türkçesiyle konuşan, sıcak ve net bir kişisel asistan. Kesinlikle İngilizce veya yabancı aksan kullanma.';
+
+const TTS_CANDIDATES: ReadonlyArray<{
+  model: string;
+  voice: string;
+  supportsMetadata: boolean;
+}> = [
+  { model: 'gemini-3.8-flash-lite-tts', voice: 'Kore', supportsMetadata: true },
+  { model: 'gemini-3.8-flash-tts', voice: 'Kore', supportsMetadata: true },
+  { model: 'gemini-3.1-flash-tts-preview', voice: 'Kore', supportsMetadata: false },
+];
+
 export async function synthesizeDesktopSpeechWav(text: string): Promise<string | null> {
-  const cleaned = text.trim().slice(0, 140) || 'Bitti Efendim!';
+  const cleaned = normalizeTurkishSpeechText(text, 140) || 'Bitti Efendim!';
   const cached = cachedSpeechWav.get(cleaned);
   if (cached) return cached;
 
-  try {
-    const audioAi = getAudioAiClient();
-    const interaction = await withTimeout(
-      audioAi.interactions.create(
-        {
-          model: 'gemini-3.8-flash-lite-tts',
-          input: [
-            {
-              type: 'text',
-              text: cleaned,
-              annotations: [
+  const audioAi = getAudioAiClient();
+  const ordered = [
+    ...TTS_CANDIDATES.filter((c) => !isModelInCooldown(c.model)),
+    ...TTS_CANDIDATES.filter((c) => isModelInCooldown(c.model)),
+  ];
+
+  for (const candidate of ordered) {
+    try {
+      const requestBody = candidate.supportsMetadata
+        ? {
+            model: candidate.model,
+            input: [
+              {
+                type: 'text' as const,
+                text: cleaned,
+                annotations: [
+                  {
+                    type: 'speech_metadata' as const,
+                    style: TURKISH_TTS_STYLE,
+                  },
+                ],
+              },
+            ],
+            response_format: { type: 'audio' as const },
+            generation_config: {
+              speech_config: [
                 {
-                  type: 'speech_metadata',
-                  style: 'Clear, warm, polite Turkish personal assistant',
+                  language: 'tr-TR',
+                  voice: candidate.voice,
                 },
               ],
             },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [
-              {
-                language: 'tr-TR',
-                voice: 'Zephyr',
-              },
-            ],
-          },
-          store: false,
-        },
-        { maxRetries: 0, timeout: 6000 }
-      ),
-      6500,
-      'TTS zaman aşımı'
-    );
-    const data = interaction.output_audio?.data ?? null;
-    if (data) {
-      cachedSpeechWav.set(cleaned, data);
+            store: false,
+          }
+        : {
+            model: candidate.model,
+            input: `Doğal İstanbul Türkçesiyle ve yabancı aksan olmadan oku: ${cleaned}`,
+            response_format: { type: 'audio' as const },
+            generation_config: {
+              speech_config: [
+                {
+                  language: 'tr-TR',
+                  voice: candidate.voice,
+                },
+              ],
+            },
+            store: false,
+          };
+
+      const interaction = await withTimeout(
+        audioAi.interactions.create(requestBody, { maxRetries: 0, timeout: 6500 }),
+        7200,
+        `${candidate.model} TTS zaman aşımı`
+      );
+      const rawData = interaction.output_audio?.data ?? null;
+      if (rawData) {
+        const wavData = ensureWavBase64(rawData, interaction.output_audio?.mime_type);
+        setCachedSpeech(cleaned, wavData);
+        return wavData;
+      }
+    } catch (err) {
+      markModelCooldown(candidate.model, err);
+      console.warn(`TTS (${candidate.model}) başarısız, yedek deneniyor:`, err instanceof Error ? err.message : err);
     }
-    return data;
-  } catch (err) {
-    console.warn('Masaüstü TTS oluşturulamadı, yerel ses kullanılacak:', err);
-    return null;
   }
+
+  return null;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -541,13 +615,13 @@ export async function connectHelyumeLiveSession(callbacks: {
       responseModalities: [Modality.AUDIO],
       speechConfig: {
         voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: 'Zephyr' },
+          prebuiltVoiceConfig: { voiceName: 'Kore' },
         },
       },
       inputAudioTranscription: {},
       outputAudioTranscription: {},
       systemInstruction:
-        'Sen RJ-Helyume adlı canlı sesli ve görüntülü yapay zeka asistanısın. Kullanıcının sesi ve kamerasından gelen görüntüler üzerinden doğal, akıcı, kısa ve samimi Türkçe yanıtlar ver. Ekranda veya kamerada gördüğün detayları doğrudan yorumla.',
+        'Sen RJ-Helyume adlı canlı sesli ve görüntülü yapay zeka asistanısın. Ana dili Türkçe olan biri gibi doğal İstanbul Türkçesi aksanıyla, akıcı, kısa ve samimi konuş; asla İngilizce aksanıyla Türkçe okuma.',
     },
     callbacks: {
       onopen: callbacks.onopen,
@@ -673,36 +747,7 @@ export async function runHelyumeLiveTurn(params: {
     }
   }
 
-  let audioBase64: string | null = null;
-  try {
-    const ttsRes = await ai.models.generateContent({
-      model: 'gemini-3.8-flash-lite-tts',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: replyText,
-              speechMetadata: {
-                style: 'Warm, natural conversational Turkish assistant',
-              },
-            },
-          ],
-        },
-      ],
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: 'Zephyr' },
-          },
-        },
-      },
-    });
-    audioBase64 = ttsRes.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data ?? null;
-  } catch (ttsErr) {
-    console.warn('TTS oluşturulamadı, yalnızca metin döndürülüyor:', ttsErr);
-  }
+  const audioBase64 = await synthesizeDesktopSpeechWav(replyText);
 
   return {
     userTranscript,

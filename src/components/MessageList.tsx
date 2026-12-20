@@ -1,5 +1,6 @@
 import { Check, Copy, Film, Image as ImageIcon, RotateCcw, Square, Volume2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { speakTurkishInBrowser } from '../lib/speech';
 import type { ChatMessage } from '../lib/storage';
 import { RJLogo } from './HelyumeLogo';
 import { MarkdownContent } from './MarkdownContent';
@@ -43,43 +44,36 @@ function CopyResponseButton({ text }: { text: string }) {
 
 function SpeakResponseButton({ text }: { text: string }) {
   const [speaking, setSpeaking] = useState(false);
+  const stopSpeechRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     return () => {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      stopSpeechRef.current?.();
+      stopSpeechRef.current = null;
     };
   }, []);
 
   const handleToggleSpeak = () => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     if (speaking) {
-      window.speechSynthesis.cancel();
+      stopSpeechRef.current?.();
+      stopSpeechRef.current = null;
       setSpeaking(false);
       return;
     }
 
-    const plain = text
-      .replace(/```[\s\S]*?```/g, ' kod bloğu ')
-      .replace(/[`*_#>-]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 1200);
-    if (!plain) return;
-
-    try {
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(plain);
-      utter.lang = 'tr-TR';
-      utter.rate = 1.02;
-      utter.onend = () => setSpeaking(false);
-      utter.onerror = () => setSpeaking(false);
-      setSpeaking(true);
-      window.speechSynthesis.speak(utter);
-    } catch {
-      setSpeaking(false);
-    }
+    stopSpeechRef.current?.();
+    stopSpeechRef.current = speakTurkishInBrowser(text, {
+      rate: 1.02,
+      onStart: () => setSpeaking(true),
+      onEnd: () => {
+        stopSpeechRef.current = null;
+        setSpeaking(false);
+      },
+      onUnavailable: () => {
+        stopSpeechRef.current = null;
+        setSpeaking(false);
+      },
+    });
   };
 
   return (
