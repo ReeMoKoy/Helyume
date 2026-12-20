@@ -50,12 +50,31 @@ test('sanitizeDesktopAction validates Turkish Q UTF-16 chars, single keys, drag 
     sanitizeDesktopAction({
       type: 'type',
       text: 'Merhaba Dünya! ğüşiöçİĞÜŞÖÇ q Q w x @:/',
+      replace: true,
       reason: 'Türkçe Q yaz',
     }),
     {
       type: 'type',
       text: 'Merhaba Dünya! ğüşiöçİĞÜŞÖÇ q Q w x @:/',
+      replace: true,
       reason: 'Türkçe Q yaz',
+    }
+  );
+
+  assert.deepEqual(
+    sanitizeDesktopAction({
+      type: 'scroll',
+      x: 520,
+      y: 480,
+      dy: -400,
+      reason: 'Listeyi kaydır',
+    }),
+    {
+      type: 'scroll',
+      x: 520,
+      y: 480,
+      dy: -400,
+      reason: 'Listeyi kaydır',
     }
   );
 
@@ -160,15 +179,23 @@ test('owner arbitrator yields immediately on input and releases after delay', ()
   assert.equal(released.resumeAtMs, null);
 });
 
-test('generated Python v5.0 agent enforces DPI awareness, UTF-16 Turkish Q, circular HUD, smooth mouse, and voice notification', () => {
+test('generated Python v5.1 agent enforces 1600p AI grid, screenDiffPct, replace-text, bottom-right HUD, and voice notification', () => {
   const script = generateDesktopAgentPythonScript(0);
+  assert.ok(script.includes('AGENT_VERSION = "5.1"'));
   assert.ok(script.includes('HOST = "127.0.0.1"'));
   assert.ok(script.includes('PAIRING_TOKEN = secrets.token_hex(6)'));
   assert.ok(script.includes('SetProcessDpiAwareness(2)'));
   assert.ok(script.includes('utf-16-le'));
   assert.ok(script.includes('KEYBOARD_LAYOUT = "tr-q"'));
   assert.ok(script.includes('KEYEVENTF_UNICODE'));
-  assert.ok(script.includes('1280, 720'));
+  assert.ok(script.includes('1600, 900'));
+  assert.ok(script.includes('annotate_ai_frame'));
+  assert.ok(script.includes('screenDiffPct'));
+  assert.ok(script.includes('aiImageBase64'));
+  assert.ok(script.includes('replace_existing'));
+  assert.ok(script.includes('pyautogui.press("backspace")'));
+  assert.ok(script.includes('pyautogui.press("enter")'));
+  assert.ok(script.includes('sw - win_w - 18'));
   assert.ok(script.includes('ai_acting_until'));
   assert.ok(script.includes('HelyumeOverlay'));
   assert.ok(script.includes('speak_turkish_async'));

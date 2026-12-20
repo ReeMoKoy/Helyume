@@ -97,7 +97,7 @@ export function Composer({
   const wrapperClass =
     variant === 'centered'
       ? 'w-full max-w-[740px] mx-auto'
-      : 'shrink-0 bg-[#131314] px-4 sm:px-6 pt-2 pb-4 sm:pb-5';
+      : 'shrink-0 bg-[#111214] px-4 sm:px-6 pt-2 pb-4 sm:pb-5';
 
   return (
     <div className={wrapperClass}>
@@ -108,29 +108,29 @@ export function Composer({
         <div
           onDragOver={(e) => e.preventDefault()}
           onDrop={handleDrop}
-          className="rounded-[28px] bg-[#1E1F20] border border-white/10 focus-within:border-white/20 px-4 sm:px-5 pt-3.5 pb-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.35)] transition-colors"
+          className="rounded-2xl bg-[#18191D] border border-white/[0.1] focus-within:border-[#A8C7FA]/50 px-4 sm:px-5 pt-3.5 pb-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.4)] transition-colors"
         >
           {attachments.length > 0 ? (
             <div className="flex flex-wrap gap-2 mb-3">
               {attachments.map((att) => (
                 <div
                   key={att.id}
-                  className="flex items-center gap-2 rounded-2xl bg-[#282A2C] border border-white/10 pr-2 pl-1.5 py-1.5 max-w-[230px]"
+                  className="flex items-center gap-2 rounded-xl bg-[#22242A] border border-white/10 pr-2 pl-1.5 py-1.5 max-w-[230px]"
                 >
                   {att.kind === 'image' && att.previewUrl ? (
                     <img
                       src={att.previewUrl}
                       alt={att.name}
-                      className="w-9 h-9 rounded-xl object-cover shrink-0"
+                      className="w-9 h-9 rounded-lg object-cover shrink-0"
                     />
                   ) : (
-                    <div className="w-9 h-9 rounded-xl bg-[#333537] text-[#A8C7FA] flex items-center justify-center shrink-0">
+                    <div className="w-9 h-9 rounded-lg bg-[#2B2D34] text-[#A8C7FA] flex items-center justify-center shrink-0">
                       <Film className="w-4 h-4" aria-hidden="true" />
                     </div>
                   )}
                   <div className="min-w-0 flex-1">
-                    <p className="text-[11px] font-medium text-[#E3E3E3] truncate">{att.name}</p>
-                    <p className="text-[10px] text-[#8E918F]">
+                    <p className="text-[11px] font-medium text-[#EAECEF] truncate">{att.name}</p>
+                    <p className="text-[10px] text-[#868A94]">
                       {att.kind === 'video' ? 'Video' : 'Görsel'}
                       {att.sizeBytes ? ` · ${formatFileSize(att.sizeBytes)}` : ''}
                     </p>
@@ -139,7 +139,7 @@ export function Composer({
                     type="button"
                     onClick={() => onRemoveAttachment(att.id)}
                     aria-label={`${att.name} eklentisini kaldır`}
-                    className="p-1 rounded-full text-[#8E918F] hover:text-[#E3E3E3] hover:bg-white/10 transition-colors cursor-pointer"
+                    className="p-1 rounded-lg text-[#868A94] hover:text-[#EAECEF] hover:bg-white/10 transition-colors cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -166,7 +166,7 @@ export function Composer({
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder="RJ-Helyume'ye sor..."
-            className="w-full resize-none bg-transparent text-[15.5px] leading-relaxed text-[#E3E3E3] placeholder:text-[#8E918F] focus:outline-none max-h-[180px]"
+            className="w-full resize-none bg-transparent text-[15.5px] leading-relaxed text-[#EAECEF] placeholder:text-[#868A94] focus:outline-none max-h-[180px]"
           />
 
           <input
@@ -184,17 +184,21 @@ export function Composer({
           />
 
           <div className="mt-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={isStreaming || attachments.length >= 4}
                 aria-label="Görsel veya video ekle"
                 title="Görsel veya video ekle"
-                className="w-9 h-9 rounded-full flex items-center justify-center text-[#C4C7C5] hover:bg-[#333537] hover:text-[#E3E3E3] disabled:opacity-40 transition-colors shrink-0 cursor-pointer"
+                className="w-9 h-9 rounded-xl flex items-center justify-center text-[#B8BCC4] hover:bg-[#22242A] hover:text-white disabled:opacity-40 transition-colors shrink-0 cursor-pointer"
               >
                 <Plus className="w-5 h-5" aria-hidden="true" />
               </button>
+
+              <span className="hidden md:inline text-[11px] text-[#868A94] pl-1">
+                Görsel veya video sürükleyip bırakabilirsin
+              </span>
 
               <div className="sm:hidden">
                 <ComposerModelSelector
@@ -216,7 +220,7 @@ export function Composer({
                 disabled={isStreaming}
                 aria-label="Canlı sesli görüşme"
                 title="Canlı sesli görüşme"
-                className="w-9 h-9 rounded-full flex items-center justify-center text-[#C4C7C5] hover:bg-[#333537] hover:text-[#E3E3E3] disabled:opacity-40 transition-colors cursor-pointer"
+                className="w-9 h-9 rounded-xl flex items-center justify-center text-[#B8BCC4] hover:bg-[#22242A] hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
               >
                 <Mic className="w-4.5 h-4.5" aria-hidden="true" />
               </button>
@@ -226,7 +230,7 @@ export function Composer({
                   type="submit"
                   aria-label="Yanıtı durdur"
                   title="Yanıtı durdur"
-                  className="w-9 h-9 rounded-full flex items-center justify-center bg-[#333537] text-[#E3E3E3] hover:bg-[#444746] transition-colors cursor-pointer"
+                  className="w-9 h-9 rounded-xl flex items-center justify-center bg-[#2B2D34] text-white hover:bg-[#363942] transition-colors cursor-pointer"
                 >
                   <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
                 </button>
@@ -236,10 +240,10 @@ export function Composer({
                   disabled={!canSend}
                   aria-label="Gönder"
                   title="Gönder"
-                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors ${
                     canSend
                       ? 'bg-[#A8C7FA] text-[#062E6F] hover:bg-[#C2D7FC] cursor-pointer'
-                      : 'bg-[#282A2C] text-[#5F6368] cursor-not-allowed'
+                      : 'bg-[#22242A] text-[#5F6368] cursor-not-allowed'
                   }`}
                 >
                   <ArrowUp className="w-4.5 h-4.5" aria-hidden="true" />
@@ -250,7 +254,7 @@ export function Composer({
         </div>
 
         {variant === 'docked' ? (
-          <p className="mt-2 text-center text-[11px] text-[#8E918F]">
+          <p className="mt-2 text-center text-[11px] text-[#868A94]">
             RJ-Helyume hata yapabilir; önemli bilgileri kontrol etmeyi unutma.
           </p>
         ) : null}

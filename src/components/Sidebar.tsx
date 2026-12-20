@@ -1,5 +1,6 @@
 import {
   Check,
+  LayoutGrid,
   MessageSquare,
   MessageSquarePlus,
   Monitor,
@@ -7,14 +8,13 @@ import {
   Search,
   Trash2,
   UserRound,
-  Users,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Conversation } from '../lib/storage';
 import { RJLogo } from './HelyumeLogo';
 
-export type AppSectionTab = 'home' | 'chat' | 'community' | 'login' | 'pc-control';
+export type AppSectionTab = 'home' | 'chat' | 'apps' | 'login' | 'pc-control';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -97,9 +97,9 @@ export function Sidebar({
   };
 
   const renderPanelContent = (isDrawer: boolean) => (
-    <div className="flex h-full w-[272px] flex-col bg-[#1E1F20] text-[#E3E3E3] select-none">
+    <div className="flex h-full w-[264px] flex-col bg-[#15161A] text-[#EAECEF] select-none">
       {/* Header row (mobile drawer close + brand) */}
-      <div className="flex items-center justify-between px-4 h-14 shrink-0">
+      <div className="flex items-center justify-between px-4 h-14 shrink-0 border-b border-white/[0.06]">
         <button
           type="button"
           onClick={() => {
@@ -109,7 +109,7 @@ export function Sidebar({
           className="inline-flex items-center gap-2.5 text-left hover:opacity-90 transition-opacity cursor-pointer"
         >
           <RJLogo className="w-5 h-5 block shrink-0" />
-          <span className="font-display text-[17px] font-medium tracking-tight text-[#E3E3E3]">
+          <span className="font-display text-[16.5px] font-semibold tracking-tight text-white">
             RJ-Helyume
           </span>
         </button>
@@ -119,7 +119,7 @@ export function Sidebar({
             type="button"
             onClick={onCloseMobile}
             aria-label="Menüyü kapat"
-            className="w-9 h-9 rounded-full flex items-center justify-center text-[#C4C7C5] hover:bg-[#333537] hover:text-[#E3E3E3] transition-colors cursor-pointer"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#B8BCC4] hover:bg-[#22242A] hover:text-white transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -129,10 +129,10 @@ export function Sidebar({
             onClick={() => setShowSearch((prev) => !prev)}
             aria-label="Sohbetlerde ara"
             title="Sohbetlerde ara"
-            className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
               showSearch
-                ? 'bg-[#333537] text-[#E3E3E3]'
-                : 'text-[#C4C7C5] hover:bg-[#333537] hover:text-[#E3E3E3]'
+                ? 'bg-[#22242A] text-[#A8C7FA]'
+                : 'text-[#B8BCC4] hover:bg-[#22242A] hover:text-white'
             }`}
           >
             <Search className="w-4 h-4" />
@@ -141,20 +141,20 @@ export function Sidebar({
       </div>
 
       {/* Primary New Chat + Navigation */}
-      <div className="px-3 pt-1 pb-2 space-y-1.5 shrink-0">
+      <div className="px-3 pt-3 pb-2 space-y-2 shrink-0">
         <button
           type="button"
           onClick={() => {
             onNewChat();
             if (isDrawer) onCloseMobile();
           }}
-          className="w-full inline-flex items-center gap-3 px-4 py-2.5 rounded-full bg-[#282A2C] hover:bg-[#333537] text-[13.5px] font-medium text-[#E3E3E3] transition-colors cursor-pointer"
+          className="w-full inline-flex items-center justify-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#A8C7FA]/12 hover:bg-[#A8C7FA]/18 border border-[#A8C7FA]/25 text-[13.5px] font-medium text-[#E3EEFF] transition-colors cursor-pointer"
         >
-          <MessageSquarePlus className="w-4 h-4 text-[#C4C7C5] shrink-0" aria-hidden="true" />
+          <MessageSquarePlus className="w-4 h-4 text-[#A8C7FA] shrink-0" aria-hidden="true" />
           <span>Yeni sohbet</span>
         </button>
 
-        <nav aria-label="Uygulama bölümleri" className="pt-2 space-y-0.5">
+        <nav aria-label="Çalışma alanı" className="pt-1 space-y-0.5">
           <button
             type="button"
             onClick={() => {
@@ -162,31 +162,31 @@ export function Sidebar({
               if (isDrawer) onCloseMobile();
             }}
             aria-current={activeTab === 'chat' ? 'page' : undefined}
-            className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-full text-[13.5px] transition-colors cursor-pointer ${
+            className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-[13.5px] transition-colors cursor-pointer ${
               activeTab === 'chat'
-                ? 'bg-[#282A2C] text-[#E3E3E3] font-medium'
-                : 'text-[#C4C7C5] hover:bg-[#282A2C]/70 hover:text-[#E3E3E3]'
+                ? 'bg-[#22242A] text-white font-medium'
+                : 'text-[#B8BCC4] hover:bg-[#22242A]/60 hover:text-white'
             }`}
           >
             <MessageSquare className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Sohbet</span>
+            <span>Playground</span>
           </button>
 
           <button
             type="button"
             onClick={() => {
-              onNavigateTab('community');
+              onNavigateTab('apps');
               if (isDrawer) onCloseMobile();
             }}
-            aria-current={activeTab === 'community' ? 'page' : undefined}
-            className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-full text-[13.5px] transition-colors cursor-pointer ${
-              activeTab === 'community'
-                ? 'bg-[#282A2C] text-[#E3E3E3] font-medium'
-                : 'text-[#C4C7C5] hover:bg-[#282A2C]/70 hover:text-[#E3E3E3]'
+            aria-current={activeTab === 'apps' ? 'page' : undefined}
+            className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-[13.5px] transition-colors cursor-pointer ${
+              activeTab === 'apps'
+                ? 'bg-[#22242A] text-[#A8C7FA] font-medium'
+                : 'text-[#B8BCC4] hover:bg-[#22242A]/60 hover:text-white'
             }`}
           >
-            <Users className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Topluluk</span>
+            <LayoutGrid className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Apps</span>
           </button>
 
           <button
@@ -196,10 +196,10 @@ export function Sidebar({
               if (isDrawer) onCloseMobile();
             }}
             aria-current={activeTab === 'pc-control' ? 'page' : undefined}
-            className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-full text-[13.5px] transition-colors cursor-pointer ${
+            className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-[13.5px] transition-colors cursor-pointer ${
               activeTab === 'pc-control'
-                ? 'bg-[#282A2C] text-[#A8C7FA] font-medium'
-                : 'text-[#C4C7C5] hover:bg-[#282A2C]/70 hover:text-[#E3E3E3]'
+                ? 'bg-[#22242A] text-[#A8C7FA] font-medium'
+                : 'text-[#B8BCC4] hover:bg-[#22242A]/60 hover:text-white'
             }`}
           >
             <Monitor className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -208,10 +208,10 @@ export function Sidebar({
         </nav>
 
         {(showSearch || isDrawer) ? (
-          <div className="pt-2">
+          <div className="pt-1">
             <div className="relative">
               <Search
-                className="w-3.5 h-3.5 text-[#8E918F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                className="w-3.5 h-3.5 text-[#868A94] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                 aria-hidden="true"
               />
               <input
@@ -219,9 +219,9 @@ export function Sidebar({
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Sohbetlerde ara..."
+                placeholder="Oturumlarda ara..."
                 aria-label="Sohbet başlıklarında ara"
-                className="w-full rounded-full bg-[#131314] border border-white/10 pl-9 pr-3 py-1.5 text-xs text-[#E3E3E3] placeholder:text-[#8E918F] focus:outline-none focus:border-[#A8C7FA]/60"
+                className="w-full rounded-xl bg-[#111214] border border-white/10 pl-9 pr-3 py-1.5 text-xs text-[#EAECEF] placeholder:text-[#868A94] focus:outline-none focus:border-[#A8C7FA]/60"
               />
             </div>
           </div>
@@ -231,12 +231,14 @@ export function Sidebar({
       {/* Recent Conversations */}
       <div className="flex-1 overflow-y-auto px-3 py-2">
         <div className="flex items-center justify-between px-3 pb-2">
-          <span className="text-[12px] font-medium text-[#C4C7C5]">Son sohbetler</span>
-          <span className="text-[11px] text-[#8E918F] tabular-nums">{conversations.length}</span>
+          <span className="text-[12px] font-medium text-[#868A94]">Son oturumlar</span>
+          <span className="font-mono text-[11px] text-[#868A94] tabular-nums">
+            {conversations.length}
+          </span>
         </div>
 
         {filtered.length === 0 ? (
-          <div className="px-3 py-6 text-[12px] leading-relaxed text-[#8E918F]">
+          <div className="px-3 py-6 text-[12px] leading-relaxed text-[#868A94]">
             {conversations.length === 0
               ? 'İlk mesajını gönderdiğinde başlık otomatik oluşur.'
               : 'Eşleşen sohbet bulunamadı.'}
@@ -255,7 +257,7 @@ export function Sidebar({
                         e.preventDefault();
                         commitEdit();
                       }}
-                      className="flex items-center gap-1 rounded-full bg-[#282A2C] border border-[#A8C7FA]/60 px-3 py-1.5"
+                      className="flex items-center gap-1 rounded-xl bg-[#22242A] border border-[#A8C7FA]/60 px-3 py-1.5"
                     >
                       <input
                         ref={editInputRef}
@@ -270,7 +272,7 @@ export function Sidebar({
                           }
                         }}
                         aria-label="Sohbet başlığını düzenle"
-                        className="flex-1 min-w-0 bg-transparent text-[13px] text-[#E3E3E3] focus:outline-none"
+                        className="flex-1 min-w-0 bg-transparent text-[13px] text-[#EAECEF] focus:outline-none"
                       />
                       <button
                         type="submit"
@@ -286,7 +288,7 @@ export function Sidebar({
                           setDraftTitle('');
                         }}
                         aria-label="Düzenlemeyi iptal et"
-                        className="p-1 text-[#8E918F] hover:text-[#E3E3E3] cursor-pointer"
+                        className="p-1 text-[#868A94] hover:text-[#EAECEF] cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -298,10 +300,10 @@ export function Sidebar({
               return (
                 <li
                   key={conv.id}
-                  className={`group flex items-center gap-1 rounded-full pr-1 transition-colors ${
+                  className={`group flex items-center gap-1 rounded-xl pr-1 transition-colors ${
                     isActive
-                      ? 'bg-[#004A77]/55 text-[#C2E7FF]'
-                      : 'text-[#E3E3E3] hover:bg-[#282A2C]'
+                      ? 'bg-[#004A77]/45 text-[#D3E8FF]'
+                      : 'text-[#EAECEF] hover:bg-[#22242A]'
                   }`}
                 >
                   <button
@@ -310,7 +312,7 @@ export function Sidebar({
                       onSelectChat(conv.id);
                       if (isDrawer) onCloseMobile();
                     }}
-                    className="flex-1 min-w-0 px-3.5 py-2 text-left cursor-pointer"
+                    className="flex-1 min-w-0 px-3 py-2 text-left cursor-pointer"
                     title={conv.title}
                   >
                     <span className="block truncate text-[13px] font-normal leading-snug">
@@ -326,7 +328,7 @@ export function Sidebar({
                         setDraftTitle(conv.title);
                       }}
                       aria-label={`Başlığı düzenle: ${conv.title}`}
-                      className="p-1.5 rounded-full text-[#8E918F] hover:text-[#E3E3E3] hover:bg-white/10 cursor-pointer"
+                      className="p-1.5 rounded-lg text-[#868A94] hover:text-[#EAECEF] hover:bg-white/10 cursor-pointer"
                     >
                       <Pencil className="w-3 h-3" />
                     </button>
@@ -334,7 +336,7 @@ export function Sidebar({
                       type="button"
                       onClick={() => onDeleteChat(conv.id)}
                       aria-label={`Sohbeti sil: ${conv.title}`}
-                      className="p-1.5 rounded-full text-[#8E918F] hover:text-[#F28B82] hover:bg-white/10 cursor-pointer"
+                      className="p-1.5 rounded-lg text-[#868A94] hover:text-[#F28B82] hover:bg-white/10 cursor-pointer"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
@@ -354,11 +356,11 @@ export function Sidebar({
             onNavigateTab('login');
             if (isDrawer) onCloseMobile();
           }}
-          className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-2xl text-left transition-colors cursor-pointer ${
-            activeTab === 'login' ? 'bg-[#282A2C]' : 'hover:bg-[#282A2C]'
+          className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-colors cursor-pointer ${
+            activeTab === 'login' ? 'bg-[#22242A]' : 'hover:bg-[#22242A]'
           }`}
         >
-          <div className="w-8 h-8 rounded-full bg-[#333537] text-[#A8C7FA] flex items-center justify-center shrink-0 text-xs font-semibold">
+          <div className="w-8 h-8 rounded-lg bg-[#2B2D34] text-[#A8C7FA] flex items-center justify-center shrink-0 text-xs font-semibold">
             {isAuthenticated ? (
               <span>{userLabel.slice(0, 1).toUpperCase()}</span>
             ) : (
@@ -366,8 +368,8 @@ export function Sidebar({
             )}
           </div>
           <div className="min-w-0 flex-1">
-            <p className="text-[13px] font-medium text-[#E3E3E3] truncate">{userLabel}</p>
-            <p className="text-[11px] text-[#8E918F] truncate">{userSublabel}</p>
+            <p className="text-[13px] font-medium text-[#EAECEF] truncate">{userLabel}</p>
+            <p className="text-[11px] text-[#868A94] truncate">{userSublabel}</p>
           </div>
         </button>
       </div>
@@ -379,8 +381,8 @@ export function Sidebar({
       {/* Desktop Collapsible Left Rail */}
       <aside
         aria-label="RJ-Helyume kenar çubuğu"
-        className={`hidden md:block shrink-0 h-full overflow-hidden border-r border-white/[0.06] bg-[#1E1F20] transition-[width] duration-200 ease-out ${
-          isOpen ? 'w-[272px]' : 'w-0 border-r-0'
+        className={`hidden md:block shrink-0 h-full overflow-hidden border-r border-white/[0.07] bg-[#15161A] transition-[width] duration-200 ease-out ${
+          isOpen ? 'w-[264px]' : 'w-0 border-r-0'
         }`}
       >
         {renderPanelContent(false)}

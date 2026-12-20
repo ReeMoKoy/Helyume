@@ -705,14 +705,17 @@ function normalizeDesktopChecklist(
 export async function planNextDesktopActions(params: {
   instruction: string;
   screenshotBase64: string;
+  aiScreenshotBase64?: string;
   screenWidth: number;
   screenHeight: number;
   cursorX?: number;
   cursorY?: number;
+  screenDiffPct?: number;
   executedSteps?: number;
   verifyCompletion?: boolean;
   currentChecklist?: DesktopChecklistItem[];
   stuckHint?: string;
+  scratchpad?: string;
   history: string[];
   engineMode?: PcEngineMode;
 }): Promise<{
@@ -720,6 +723,7 @@ export async function planNextDesktopActions(params: {
   understoodGoal: string;
   observation: string;
   thought: string;
+  scratchpad: string;
   checklist: DesktopChecklistItem[];
   completedChecklistCount: number;
   needsVerificationPass: boolean;
@@ -729,13 +733,15 @@ export async function planNextDesktopActions(params: {
   const startedAt = Date.now();
   const cleaned = params.instruction.trim().slice(0, 800);
   const ai = getAiClient();
-  const base64 = params.screenshotBase64.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
+  const rawImage = params.aiScreenshotBase64?.trim() || params.screenshotBase64;
+  const base64 = rawImage.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
   const mode: PcEngineMode = params.engineMode === 'fast' ? 'fast' : 'smart';
   const executedSteps = Math.max(0, Math.round(Number(params.executedSteps) || 0));
   const verifyCompletion = Boolean(params.verifyCompletion);
   const currentChecklist = Array.isArray(params.currentChecklist)
     ? params.currentChecklist.slice(0, 6)
     : [];
+  const prevScratchpad = typeof params.scratchpad === 'string' ? params.scratchpad.trim().slice(0, 600) : '';
 
   const historyText =
     params.history.length > 0
@@ -747,33 +753,52 @@ export async function planNextDesktopActions(params: {
       ? `Mevcut fare konumu: (${Math.round(params.cursorX)}, ${Math.round(params.cursorY)}) [0..1000]`
       : '';
 
+  const diffText =
+    typeof params.screenDiffPct === 'number' && Number.isFinite(params.screenDiffPct)
+      ? `SON HAMLE SONRASI EKRAN DEĞİŞİMİ: %${params.screenDiffPct.toFixed(2)}${
+          executedSteps > 0 && params.screenDiffPct < 0.2
+            ? ' (DİKKAT: Ekran neredeyse hiç değişmedi — önceki tıklama veya tuş hedefi ıskalamış olabilir! Aynı noktaya körü körüne tıklamayı/yazmayı tekrarlama.)'
+            : ''
+        }`
+      : '';
+
+  const scratchpadText = prevScratchpad
+    ? `MEVCUT HAFIZA NOTUN (scratchpad):\n${prevScratchpad}`
+    : 'MEVCUT HAFIZA NOTUN (scratchpad): Henüz not yok.';
+
   const verifyNotice = verifyCompletion
-    ? 'SON KONTROL TURU: Önceki turda görevin tamamlandığını belirttin. Bu YENİ canlı ekran görüntüsünü incele; kullanıcının istediği her şey ekranda gerçekten bittiyse tek başına "done" döndür, eksik veya yüklenen bir yer varsa "done" VERME, fareyle devam et!'
+    ? 'SON KONTROL TURU: Önceki turda görevin tamamlandığını belirttin. Bu YENİ canlı ekran görüntüsünü incele; kullanıcının istediği her şey ekranda gerçekten eksiksiz tamamlandıysa tek başına "done" döndür, eksik veya yarım bir yer varsa "done" VERME, fareyle tamamla!'
     : '';
 
   const stuckNotice = params.stuckHint
-    ? `TAKILMA UYARISI: ${params.stuckHint} — Aynı koordinata tıklamayı tekrarlama; ekranda başka bir öğeye tıklamayı veya kaydırmayı dene.`
+    ? `TAKILMA UYARISI: ${params.stuckHint} — Aynı koordinata tıklamayı veya aynı yazıyı yazmayı tekrarlama; cetvelden yeni hedefin merkezini oku.`
     : '';
 
   const systemInstruction = [
-    'Sen RJ-Helyume Control adlı otonom Windows/Masaüstü faresini kontrol eden yapay zekasın.',
-    'Kullanıcının canlı ekranını görüyor ve kendi kararlarınla işi sonuna kadar fare + klavye ile tamamlıyorsun.',
+    'Sen RJ-Helyume Control adlı yüksek doğruluklu otonom Windows masaüstü operatörüsün.',
+    'Canlı ekranı 0..1000 koordinat ızgarası ve mevcut imleç nişangahıyla görüyorsun.',
     '',
-    '1) FARE ÖNCELİKLİ OTONOM KONTROL (KOMUT YERİNE FARE İLE YAP):',
-    '- Eylemleri ezbere klavye kısayolları (Win+R, Alt+Tab, CMD vb.) ile DEĞİL, doğrudan FARE İLE GÖRSEL OLARAK yap!',
-    '- Bir pencereyi kapatmadan gizlemek için pencerenin sağ üstündeki simge durumuna küçültme (_) düğmesine FARE ile tıkla (asla X kapatma düğmesine basma) veya görev çubuğundaki uygulamaya FARE ile tıkla.',
-    '- Oyunlarda veya uygulamalarda (ör. BlueStacks, Hay Day, tarayıcı, programlar): fareyi hedef öğeye götürüp click / double_click yap; sürükleyip bırakma gereken işlerde (ekin ekme, ürün sürükleme, haritayı kaydırma) drag(x, y, x2, y2) veya scroll kullan.',
-    '- Yazı yazmak için önce fareyle metin kutusuna click yap, sonra type ile Türkçe Q uyumlu metin yaz.',
-    '- Ekranın üst-orta kısmındaki yuvarlak "Helyume" durum göstergesi kendi göstergendir, asla onun üzerine tıklama.',
+    '1) KESİN GÖRSEL HİZALAMA (CETVEL + NİŞANGAH + EKRAN DEĞİŞİMİ):',
+    '- Görselin üst ve sol kenarlarında 100..900 siyah kutulu 0..1000 cetveli, ince mavi ızgara çizgileri ve fare imlecinin şu anki yerini gösteren camgöbeği artı nişangahı bulunur.',
+    '- Her butonun, sekmenin veya metin kutusunun TAM MERKEZİNİ cetvelden okuyarak (x, y) seç.',
+    '- SON HAMLE SONRASI EKRAN DEĞİŞİMİ %0.2 altındaysa önceki tıklama hedefe oturmamıştır; körü körüne yazı yazma veya aynı pikseli tıklama, yeni hedef merkezi belirle.',
+    '- Sağ-alt köşedeki küçük yuvarlak "Helyume" göstergesi kendi durum göstergendir, asla üzerine tıklama.',
     '',
-    '2) KENDİ STRATEJİNİ BELİRLE VE YARIM BIRAKMA:',
-    '- Sabit şablon adım listesine bağlı kalma; şu an ekranda ne görüyorsan ona göre sıradaki en mantıklı 1-3 fare/klavye hamlesini üret.',
-    '- "observation" alanına ekranda şu an ne gördüğünü 1 kısa cümlede yaz; "thought" alanına şu an yapacağın hamleyi kısa Türkçe yaz (bu metin masaüstündeki yuvarlak Helyume simgesinin altında canlı gösterilir).',
-    '- İş tamamen bitmeden veya uygulama/ekran yüklenirken ASLA "done" döndürme; "wait" (700..2200 ms) kullan ve devam et. Yalnızca görev eksiksiz bittiğinde tek başına "done" döndür.',
+    '2) SIFIR TEKRAR VE SIFIR EKSTRA YAZI (ÇOK ÖNEMLİ):',
+    '- "Son uygulanan hamleler" ve "MEVCUT HAFIZA NOTUN" bilgisini her tur mutlaka kontrol et; zaten yazdığın ve ekranda doğru görünen bir başlığı, maddeyi veya yazıyı ASLA ikinci kez yazma!',
+    '- PowerPoint / Slaytlar / Tarayıcı / Arama kutusu / Başlık kutusuna yazarken içinde yer tutucu ("Başlık eklemek için tıklayın") veya eski/yanlış yazı varsa "type" eyleminde mutlaka `"replace": true` gönder (önce Ctrl+A + BackSpace ile temizler, sonra yazar).',
+    '- Aynı kutuya sadece devam/ekleme yapacaksan `"replace": false` kullan. Çok satırlı slayt maddeleri için metin içinde `\\n` kullan; sistem gerçek Enter tuşuna basar.',
+    '- "scratchpad" alanına görevdeki kesin ilerlemeni kısa ve net kaydet (ör. "Slayt 1/5 başlık ve alt başlık yazıldı; şimdi Yeni Slayt açılıyor").',
     '',
-    '3) KOORDİNATLAR VE EYLEMLER:',
-    '- x, y, x2, y2 değerleri sol-üst (0,0), sağ-alt (1000,1000) normalize edilir.',
-    '- Eylemler: click(x,y) | double_click(x,y) | right_click(x,y) | move(x,y) | drag(x,y,x2,y2) | type(text) | key(key) | hold_key(key,ms) | hotkey(keys) | scroll(dy) | wait(ms) | done(reason,evidence).',
+    '3) FARE ÖNCELİKLİ OTONOM ÇALIŞMA VE EN FAZLA 1-2 HAMLE:',
+    '- İşleri ezbere CMD/Win+R ile değil, görerek FARE ile yap (PowerPoint butonları, slayt düzeni, Yeni Slayt, simge durumuna küçültme `_`, oyunlarda drag/click).',
+    '- Yeni sekme, menü, pencere veya diyalog açan tıklamadan sonra ikinci kör eylem ekleme — tek hamle döndür ki taze ekranı görüp hatasız devam edebilesin.',
+    '- Yalnızca `[click(metin_kutusu_merkezi), type(metin, replace: true)]` veya `[click(arama), key("enter")]` gibi doğrudan eşleşen 1-2 hamleyi aynı turda birleştir.',
+    '- "observation": şu an ekranda ne gördüğünü; "thought": hemen şimdi yapacağın hamleyi kısa Türkçe yaz (masaüstü yuvarlağının altında gösterilir).',
+    '- İşin tüm parçaları (ör. istenen tüm slaytlar, başlıklar, maddeler, kayıt) ekranda doğrulanmadan ASLA "done" döndürme.',
+    '',
+    '4) EYLEMLER (0..1000 KOORDİNAT):',
+    '- click(x,y) | double_click(x,y) | right_click(x,y) | move(x,y) | drag(x,y,x2,y2) | type(text,replace?) | key(key) | hold_key(key,ms) | hotkey(keys) | scroll(x?,y?,dy) | wait(ms) | done(reason,evidence).',
   ].join('\n');
 
   const responseSchema = {
@@ -782,6 +807,7 @@ export async function planNextDesktopActions(params: {
       understoodGoal: { type: 'string' },
       observation: { type: 'string' },
       thought: { type: 'string' },
+      scratchpad: { type: 'string' },
       actions: {
         type: 'array',
         items: {
@@ -793,6 +819,7 @@ export async function planNextDesktopActions(params: {
             x2: { type: 'number' },
             y2: { type: 'number' },
             text: { type: 'string' },
+            replace: { type: 'boolean' },
             key: { type: 'string' },
             keys: {
               type: 'array',
@@ -807,7 +834,7 @@ export async function planNextDesktopActions(params: {
         },
       },
     },
-    required: ['understoodGoal', 'observation', 'thought', 'actions'],
+    required: ['understoodGoal', 'observation', 'thought', 'scratchpad', 'actions'],
   };
 
   const candidates: Array<{
@@ -817,14 +844,14 @@ export async function planNextDesktopActions(params: {
   }> =
     mode === 'fast'
       ? [
-          { model: 'gemini-helium', thinkingLevel: 'minimal', timeoutMs: 6500 },
-          { model: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 8500 },
-          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal', timeoutMs: 5500 },
+          { model: 'gemini-helium', thinkingLevel: 'low', timeoutMs: 8500 },
+          { model: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 11000 },
+          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal', timeoutMs: 6500 },
         ]
       : [
-          { model: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 9500 },
-          { model: 'gemini-helium', thinkingLevel: 'minimal', timeoutMs: 6500 },
-          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal', timeoutMs: 5500 },
+          { model: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 12000 },
+          { model: 'gemini-helium', thinkingLevel: 'low', timeoutMs: 8500 },
+          { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal', timeoutMs: 6500 },
         ];
 
   let lastError: unknown;
@@ -856,10 +883,12 @@ export async function planNextDesktopActions(params: {
                 `Görev: ${cleaned}`,
                 `Ekran: ${params.screenWidth}x${params.screenHeight} · Yapılan Hamle: ${executedSteps}`,
                 cursorText,
+                diffText,
+                scratchpadText,
                 historyText,
                 stuckNotice,
                 verifyNotice,
-                'Canlı ekranı incele ve sonraki 1-3 fare/klavye eylemini JSON olarak döndür.',
+                'Cetvelli canlı ekranı incele, hafıza notunu güncelle ve sıradaki 1-2 fare/klavye hamlesini JSON döndür.',
               ]
                 .filter(Boolean)
                 .join('\n\n'),
@@ -875,6 +904,7 @@ export async function planNextDesktopActions(params: {
         understoodGoal?: unknown;
         observation?: unknown;
         thought?: unknown;
+        scratchpad?: unknown;
         actions?: unknown;
       };
 
@@ -890,11 +920,15 @@ export async function planNextDesktopActions(params: {
         typeof parsed.thought === 'string' && parsed.thought.trim()
           ? parsed.thought.trim().slice(0, 220)
           : 'Sonraki hamle uygulanıyor.';
+      const scratchpad =
+        typeof parsed.scratchpad === 'string' && parsed.scratchpad.trim()
+          ? parsed.scratchpad.trim().slice(0, 600)
+          : prevScratchpad;
 
       const allowDone = executedSteps > 0;
       let actions = sanitizeDesktopActions(parsed.actions ?? parsed, {
         allowDone,
-        maxSteps: 3,
+        maxSteps: 2,
       });
 
       const doneGate = shouldConfirmDone({
@@ -925,6 +959,7 @@ export async function planNextDesktopActions(params: {
         understoodGoal,
         observation,
         thought,
+        scratchpad,
         checklist: normalized.checklist,
         completedChecklistCount: normalized.completedChecklistCount,
         needsVerificationPass: doneGate.needsVerificationPass,

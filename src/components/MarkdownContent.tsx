@@ -25,7 +25,7 @@ function InlineRenderer({ text }: { text: string }) {
           return (
             <code
               key={idx}
-              className="font-mono text-[13px] px-1.5 py-0.5 rounded-md bg-[#282A2C] text-[#A8C7FA]"
+              className="font-mono text-[13px] px-1.5 py-0.5 rounded-md bg-[#22242A] text-[#A8C7FA]"
             >
               {seg.text}
             </code>
@@ -64,14 +64,14 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   };
 
   return (
-    <div className="my-4 overflow-hidden rounded-2xl border border-white/[0.08] bg-[#1E1F20] text-[#E3E3E3]">
-      <div className="flex items-center justify-between px-4 py-2 border-b border-white/[0.06] text-xs text-[#C4C7C5]">
+    <div className="my-4 overflow-hidden rounded-2xl border border-white/[0.08] bg-[#18191D] text-[#EAECEF]">
+      <div className="flex items-center justify-between px-4 py-2 border-b border-white/[0.06] text-xs text-[#B8BCC4]">
         <span className="font-mono">{lang || 'metin'}</span>
         <button
           type="button"
           onClick={handleCopy}
           aria-label="Kodu kopyala"
-          className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[#C4C7C5] hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1.5 rounded-lg px-2 py-0.5 text-[#B8BCC4] hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
         >
           {copied ? (
             <Check className="w-3.5 h-3.5 text-[#A8C7FA]" />
@@ -92,7 +92,7 @@ export function MarkdownContent({ content }: { content: string }) {
   const blocks = parseMarkdownBlocks(content);
 
   return (
-    <div className="space-y-3.5 text-[15px] leading-[1.72] text-[#E3E3E3]">
+    <div className="space-y-3.5 text-[15px] leading-[1.72] text-[#EAECEF]">
       {blocks.map((block, index) => {
         if (block.type === 'heading') {
           if (block.level === 1) {
@@ -180,11 +180,11 @@ export function MarkdownContent({ content }: { content: string }) {
           return (
             <div
               key={index}
-              className="my-4 overflow-x-auto rounded-2xl border border-white/10 bg-[#1E1F20]"
+              className="my-4 overflow-x-auto rounded-2xl border border-white/10 bg-[#18191D]"
             >
               <table className="w-full text-left text-xs sm:text-[13px] border-collapse">
                 <thead>
-                  <tr className="border-b border-white/10 bg-[#282A2C]">
+                  <tr className="border-b border-white/10 bg-[#22242A]">
                     {block.headers.map((header, idx) => (
                       <th
                         key={idx}
@@ -199,7 +199,7 @@ export function MarkdownContent({ content }: { content: string }) {
                   {block.rows.map((row, rIdx) => (
                     <tr key={rIdx} className="hover:bg-white/[0.03]">
                       {block.headers.map((_, cIdx) => (
-                        <td key={cIdx} className="px-4 py-2.5 text-[#E3E3E3] align-top">
+                        <td key={cIdx} className="px-4 py-2.5 text-[#EAECEF] align-top">
                           <InlineRenderer text={row[cIdx] ?? ''} />
                         </td>
                       ))}

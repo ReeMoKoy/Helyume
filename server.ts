@@ -38,7 +38,7 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '16mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, service: 'rj-helyume' });
@@ -65,14 +65,17 @@ async function startServer() {
     const body = req.body as {
       instruction?: unknown;
       screenshotBase64?: unknown;
+      aiScreenshotBase64?: unknown;
       screenWidth?: unknown;
       screenHeight?: unknown;
       cursorX?: unknown;
       cursorY?: unknown;
+      screenDiffPct?: unknown;
       executedSteps?: unknown;
       verifyCompletion?: unknown;
       currentChecklist?: unknown;
       stuckHint?: unknown;
+      scratchpad?: unknown;
       history?: unknown;
       engineMode?: unknown;
     };
@@ -80,6 +83,8 @@ async function startServer() {
     const instruction = typeof body?.instruction === 'string' ? body.instruction.trim() : '';
     const screenshotBase64 =
       typeof body?.screenshotBase64 === 'string' ? body.screenshotBase64.trim() : '';
+    const aiScreenshotBase64 =
+      typeof body?.aiScreenshotBase64 === 'string' ? body.aiScreenshotBase64.trim() : '';
     const engineMode: PcEngineMode = body?.engineMode === 'fast' ? 'fast' : 'smart';
 
     if (instruction.length < 2) {
@@ -89,7 +94,7 @@ async function startServer() {
       return;
     }
 
-    if (!screenshotBase64 || screenshotBase64.length < 32) {
+    if ((!screenshotBase64 || screenshotBase64.length < 32) && (!aiScreenshotBase64 || aiScreenshotBase64.length < 32)) {
       res
         .status(400)
         .json({ error: 'Ana bilgisayarın canlı ekran görüntüsü (screenshotBase64) gerekli.' });
@@ -98,7 +103,7 @@ async function startServer() {
 
     try {
       const history = Array.isArray(body.history)
-        ? body.history.filter((item): item is string => typeof item === 'string').slice(-16)
+        ? body.history.filter((item): item is string => typeof item === 'string').slice(-18)
         : [];
       const currentChecklist = Array.isArray(body.currentChecklist)
         ? (body.currentChecklist as DesktopChecklistItem[])
@@ -106,15 +111,19 @@ async function startServer() {
 
       const result = await planNextDesktopActions({
         instruction,
-        screenshotBase64,
+        screenshotBase64: screenshotBase64 || aiScreenshotBase64,
+        aiScreenshotBase64: aiScreenshotBase64 || undefined,
         screenWidth: Number(body.screenWidth) || 1920,
         screenHeight: Number(body.screenHeight) || 1080,
         cursorX: typeof body.cursorX === 'number' ? body.cursorX : undefined,
         cursorY: typeof body.cursorY === 'number' ? body.cursorY : undefined,
+        screenDiffPct:
+          typeof body.screenDiffPct === 'number' ? body.screenDiffPct : undefined,
         executedSteps: Number(body.executedSteps) || 0,
         verifyCompletion: Boolean(body.verifyCompletion),
         currentChecklist,
         stuckHint: typeof body.stuckHint === 'string' ? body.stuckHint : undefined,
+        scratchpad: typeof body.scratchpad === 'string' ? body.scratchpad : undefined,
         history,
         engineMode,
       });
@@ -125,6 +134,7 @@ async function startServer() {
         understoodGoal: result.understoodGoal,
         observation: result.observation,
         thought: result.thought,
+        scratchpad: result.scratchpad,
         checklist: result.checklist,
         completedChecklistCount: result.completedChecklistCount,
         needsVerificationPass: result.needsVerificationPass,

@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Square,
   Unplug,
+  Volume2,
 } from 'lucide-react';
 import {
   DEFAULT_AGENT_WS_URL,
@@ -33,15 +34,17 @@ import {
 
 interface RemotePcControlViewProps {
   onBackToChat: () => void;
+  initialCommand?: string;
 }
 
 const INSTALL_CMD = 'pip install websockets pyautogui pynput mss pillow';
 const RUN_CMD = 'cd /d "%USERPROFILE%\\Downloads" && py helyume_pc_agent.py';
 
 const QUICK_COMMANDS = [
+  "PowerPoint'te 4 slaytlık 'Yapay Zeka Geleceği' sunumu hazırla",
   'Chrome’u aç ve youtube.com adresine git',
-  'Not Defteri aç ve "Merhaba Dünya! ğüşiöç q Q" yaz',
-  'İndirilenler klasörünü aç',
+  'Not Defteri aç ve günlük yapılacaklar listesi yaz',
+  "Aktif pencereyi küçültüp BlueStacks'e geç",
 ] as const;
 
 function nowTimeLabel(): string {
@@ -72,7 +75,10 @@ function downloadTextFile(filename: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
-export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) {
+export function RemotePcControlView({
+  onBackToChat,
+  initialCommand,
+}: RemotePcControlViewProps) {
   const [wsUrl, setWsUrl] = useState(DEFAULT_AGENT_WS_URL);
   const [pairingToken, setPairingToken] = useState('');
   const [resumeDelaySec, setResumeDelaySec] = useState<number>(DEFAULT_OWNER_RESUME_DELAY_SEC);
@@ -94,17 +100,21 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
   const [lastPointer, setLastPointer] = useState<{ x: number; y: number; label: string } | null>(
     null
   );
+  const [lastScreenDiffPct, setLastScreenDiffPct] = useState<number | null>(null);
+  const [testingVoice, setTestingVoice] = useState(false);
   const [ownerOverrideRemaining, setOwnerOverrideRemaining] = useState(0);
 
-  const [commandInput, setCommandInput] = useState('');
+  const [commandInput, setCommandInput] = useState(initialCommand ?? '');
   const [runStatus, setRunStatus] = useState<'idle' | 'running' | 'paused' | 'done' | 'error'>(
     'idle'
   );
   const [stepCount, setStepCount] = useState(0);
   const [understoodGoal, setUnderstoodGoal] = useState<string | null>(null);
+  const [scratchpadNote, setScratchpadNote] = useState<string | null>(null);
   const [logs, setLogs] = useState<DesktopAgentLogEntry[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const logsEndRef = useRef<HTMLDivElement | null>(null);
   const runTokenRef = useRef(0);
   const ownerOverrideRef = useRef(false);
   const pausedRef = useRef(false);
@@ -114,6 +124,8 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
   const captureResolverRef = useRef<
     | ((frame: {
         imageBase64: string;
+        aiImageBase64?: string;
+        screenDiffPct?: number;
         width: number;
         height: number;
         cursorX?: number;
@@ -152,6 +164,16 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
     return () => window.clearTimeout(timer);
   }, [ownerOverrideRemaining]);
 
+  useEffect(() => {
+    if (initialCommand) {
+      setCommandInput(initialCommand);
+    }
+  }, [initialCommand]);
+
+  useEffect(() => {
+    logsEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [logs.length]);
+
   const appendLog = useCallback((entry: Omit<DesktopAgentLogEntry, 'id' | 'time'>) => {
     setLogs((prev) => [
       ...prev.slice(-70),
@@ -174,6 +196,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
     setConnecting(false);
     setMode('disconnected');
     setAgentVersion(null);
+    setLastScreenDiffPct(null);
     if (captureRejecterRef.current) {
       captureRejecterRef.current(new Error('Bağlantı kapatıldı.'));
       captureResolverRef.current = null;
@@ -214,6 +237,8 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
     }
     return new Promise<{
       imageBase64: string;
+      aiImageBase64?: string;
+      screenDiffPct?: number;
       width: number;
       height: number;
       cursorX?: number;
@@ -316,6 +341,8 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             version?: string;
             remainingSec?: number;
             imageBase64?: string;
+            aiImageBase64?: string;
+            screenDiffPct?: number;
             width?: number;
             height?: number;
             cursorX?: number;
@@ -364,8 +391,14 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             const w = Number(msg.width) || 1920;
             const h = Number(msg.height) || 1080;
             setScreenSize({ width: w, height: h });
+            const diffVal =
+              typeof msg.screenDiffPct === 'number' ? msg.screenDiffPct : undefined;
+            setLastScreenDiffPct(diffVal ?? null);
             captureResolverRef.current?.({
               imageBase64: msg.imageBase64,
+              aiImageBase64: typeof msg.aiImageBase64 === 'string' ? msg.aiImageBase64 : undefined,
+              screenDiffPct:
+                typeof msg.screenDiffPct === 'number' ? msg.screenDiffPct : undefined,
               width: w,
               height: h,
               cursorX: typeof msg.cursorX === 'number' ? msg.cursorX : undefined,
@@ -446,57 +479,81 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
     []
   );
 
+  const speakPhraseOnPc = useCallback(
+    async (
+      phrase: string,
+      statusState: 'idle' | 'working' | 'paused' | 'done' | 'error' = 'done'
+    ) => {
+      sendAgentStatus(phrase, statusState);
+
+      let audioBase64 = '';
+      try {
+        const resp = await fetch('/api/pc-control/speak', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: phrase }),
+        });
+        const raw = await resp.text();
+        if (resp.ok && raw) {
+          const parsed = JSON.parse(raw) as { audioBase64?: string | null };
+          if (parsed.audioBase64) audioBase64 = parsed.audioBase64;
+        }
+      } catch {
+        // Ignore TTS fetch error and fall back to local speech
+      }
+
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'speak', text: phrase, audioBase64 }));
+          return;
+        } catch {
+          // Fallback to browser audio below
+        }
+      }
+
+      if (audioBase64) {
+        try {
+          const audio = new Audio(`data:audio/wav;base64,${audioBase64}`);
+          await audio.play();
+          return;
+        } catch {
+          // Fallback to speechSynthesis
+        }
+      }
+
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          const utter = new SpeechSynthesisUtterance(phrase);
+          utter.lang = 'tr-TR';
+          utter.rate = 1;
+          window.speechSynthesis.cancel();
+          window.speechSynthesis.speak(utter);
+        } catch {
+          // Ignore speechSynthesis errors
+        }
+      }
+    },
+    [sendAgentStatus]
+  );
+
   const announceDoneVoice = useCallback(async () => {
-    const phrase = 'Bitti Efendim!';
-    sendAgentStatus(phrase, 'done');
+    await speakPhraseOnPc('Bitti Efendim!', 'done');
+  }, [speakPhraseOnPc]);
 
-    let audioBase64 = '';
+  const testVoiceFeedback = useCallback(async () => {
+    if (testingVoice) return;
+    setTestingVoice(true);
     try {
-      const resp = await fetch('/api/pc-control/speak', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: phrase }),
+      await speakPhraseOnPc('Hazırım Efendim!', 'idle');
+      appendLog({
+        kind: 'info',
+        title: 'Sesli yanıt test edildi',
+        detail: 'Masaüstü köprüsüne "Hazırım Efendim!" ses komutu gönderildi.',
       });
-      const raw = await resp.text();
-      if (resp.ok && raw) {
-        const parsed = JSON.parse(raw) as { audioBase64?: string | null };
-        if (parsed.audioBase64) audioBase64 = parsed.audioBase64;
-      }
-    } catch {
-      // Ignore TTS fetch error and fall back to local speech
+    } finally {
+      window.setTimeout(() => setTestingVoice(false), 1200);
     }
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        wsRef.current.send(JSON.stringify({ type: 'speak', text: phrase, audioBase64 }));
-        return;
-      } catch {
-        // Fallback to browser audio below
-      }
-    }
-
-    if (audioBase64) {
-      try {
-        const audio = new Audio(`data:audio/wav;base64,${audioBase64}`);
-        await audio.play();
-        return;
-      } catch {
-        // Fallback to speechSynthesis
-      }
-    }
-
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        const utter = new SpeechSynthesisUtterance(phrase);
-        utter.lang = 'tr-TR';
-        utter.rate = 1;
-        window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(utter);
-      } catch {
-        // Ignore speechSynthesis errors
-      }
-    }
-  }, [sendAgentStatus]);
+  }, [appendLog, speakPhraseOnPc, testingVoice]);
 
   const startMission = useCallback(
     async (overrideInstruction?: string) => {
@@ -516,11 +573,13 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
       pausedRef.current = false;
       setStepCount(0);
       setUnderstoodGoal(null);
+      setScratchpadNote(null);
       setLogs([]);
       setMobilePane('screen');
 
       const token = ++runTokenRef.current;
       const history: string[] = [];
+      let scratchpad = '';
       let executedActionsCount = 0;
       let verifyNextTurn = false;
       let lastActionSig = '';
@@ -553,6 +612,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             understoodGoal?: string;
             observation?: string;
             thought?: string;
+            scratchpad?: string;
             needsVerificationPass?: boolean;
             engine?: string;
             latencyMs?: number;
@@ -571,14 +631,17 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                 body: JSON.stringify({
                   instruction,
                   screenshotBase64: shot.imageBase64,
+                  aiScreenshotBase64: shot.aiImageBase64 || shot.imageBase64,
                   screenWidth: shot.width,
                   screenHeight: shot.height,
                   cursorX: shot.cursorX,
                   cursorY: shot.cursorY,
+                  screenDiffPct: shot.screenDiffPct,
                   executedSteps: executedActionsCount,
                   verifyCompletion: verifyNextTurn,
                   stuckHint,
-                  history: history.slice(-14),
+                  scratchpad,
+                  history: history.slice(-18),
                   engineMode: engineModeRef.current,
                 }),
               });
@@ -618,6 +681,10 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
           }
 
           if (data.understoodGoal) setUnderstoodGoal(data.understoodGoal);
+          if (typeof data.scratchpad === 'string' && data.scratchpad.trim()) {
+            scratchpad = data.scratchpad.trim();
+            setScratchpadNote(scratchpad);
+          }
 
           if (data.observation || data.thought) {
             appendLog({
@@ -650,7 +717,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
               : [];
           const actions = sanitizeDesktopActions(rawActions, {
             allowDone: verifyNextTurn && executedActionsCount > 0,
-            maxSteps: 3,
+            maxSteps: 2,
           });
 
           // Confirmed final completion ONLY after fresh-screen verifyNextTurn pass
@@ -677,7 +744,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
               setLastPointer({ x: action.x, y: action.y, label: action.reason });
             }
 
-            const sig = `${action.type}:${action.x ?? ''}:${action.y ?? ''}:${action.text ?? ''}:${action.key ?? ''}`;
+            const sig = `${action.type}:${action.x ?? ''}:${action.y ?? ''}:${action.text ?? ''}:${action.replace ? 'R' : ''}:${action.key ?? ''}:${action.dy ?? ''}`;
             if (sig === lastActionSig && action.type !== 'wait') {
               repeatCount += 1;
             } else {
@@ -699,9 +766,16 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             }
 
             executedActionsCount += 1;
-            const summary = `${action.type}${
-              action.text ? `("${action.text.slice(0, 32)}")` : action.key ? `(${action.key})` : ''
-            } — ${action.reason}`;
+            const coordTag =
+              typeof action.x === 'number' && typeof action.y === 'number'
+                ? `@(${action.x},${action.y})`
+                : '';
+            const textTag = action.text
+              ? `(${action.replace ? 'sil+' : ''}"${action.text.replace(/\s+/g, ' ').slice(0, 160)}")`
+              : action.key
+                ? `(${action.key})`
+                : '';
+            const summary = `${action.type}${coordTag}${textTag} — ${action.reason}`;
             history.push(summary);
             appendLog({
               kind: 'action',
@@ -710,7 +784,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             });
 
             if (action.type !== 'wait') {
-              await sleep(180);
+              await sleep(220);
             }
           }
         }
@@ -791,9 +865,9 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
   const isRunning = runStatus === 'running';
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[#131314] text-[#E3E3E3]">
+    <div className="flex h-full flex-col overflow-hidden bg-[#111214] text-[#EAECEF]">
       {/* Header Toolbar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#17181A] px-4 py-2.5">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#16171A] px-4 py-2.5">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -801,7 +875,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
               disconnectBridge();
               onBackToChat();
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#1E1F20] px-3 py-1.5 text-xs font-medium text-[#E3E3E3] whitespace-nowrap shrink-0 transition-colors hover:bg-white/[0.08]"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-[#18191D] px-3 py-1.5 text-xs font-medium text-[#EAECEF] whitespace-nowrap shrink-0 transition-colors hover:bg-[#22242A] cursor-pointer"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             <span>Sohbete Dön</span>
@@ -811,12 +885,12 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             <h1 className="font-display text-sm font-semibold tracking-tight text-white whitespace-nowrap">
               Ana PC Kontrolü
             </h1>
-            <span className="hidden text-xs text-[#8E918F] sm:inline" aria-hidden="true">
+            <span className="hidden text-xs text-[#868A94] sm:inline" aria-hidden="true">
               ·
             </span>
             <span
               className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${
-                mode === 'connected' ? 'text-emerald-400' : 'text-[#9AA0A6]'
+                mode === 'connected' ? 'text-emerald-400' : 'text-[#868A94]'
               }`}
             >
               {mode === 'connected' ? (
@@ -833,14 +907,14 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
 
         {/* Engine, Owner Yield, Step Budget */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#1E1F20] p-0.5">
+          <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#18191D] p-0.5">
             <button
               type="button"
               onClick={() => setEngineMode('smart')}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`rounded-lg px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 engineMode === 'smart'
-                  ? 'bg-[#A8C7FA] text-[#131314]'
-                  : 'text-[#C4C7C5] hover:text-white'
+                  ? 'bg-[#A8C7FA] text-[#111214]'
+                  : 'text-[#B8BCC4] hover:text-white'
               }`}
             >
               Derin · Hydrogen
@@ -848,17 +922,17 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             <button
               type="button"
               onClick={() => setEngineMode('fast')}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`rounded-lg px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 engineMode === 'fast'
-                  ? 'bg-[#A8C7FA] text-[#131314]'
-                  : 'text-[#C4C7C5] hover:text-white'
+                  ? 'bg-[#A8C7FA] text-[#111214]'
+                  : 'text-[#B8BCC4] hover:text-white'
               }`}
             >
               Hızlı · Helium
             </button>
           </div>
 
-          <div className="hidden items-center gap-1 rounded-lg border border-white/[0.08] bg-[#1E1F20] px-2 py-1 text-xs text-[#C4C7C5] md:inline-flex">
+          <div className="hidden items-center gap-1 rounded-xl border border-white/[0.08] bg-[#18191D] px-2.5 py-1 text-xs text-[#B8BCC4] md:inline-flex">
             <Hand className="h-3.5 w-3.5 text-[#A8C7FA]" />
             <span className="whitespace-nowrap">Bırakma:</span>
             {DELAY_OPTIONS.map((sec) => (
@@ -866,10 +940,10 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                 key={sec}
                 type="button"
                 onClick={() => setResumeDelaySec(sec)}
-                className={`rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors ${
+                className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors cursor-pointer ${
                   resumeDelaySec === sec
                     ? 'bg-[#A8C7FA]/20 text-[#A8C7FA]'
-                    : 'text-[#9AA0A6] hover:text-white'
+                    : 'text-[#868A94] hover:text-white'
                 }`}
               >
                 {sec === 0 ? 'Kesintisiz' : `${sec}s`}
@@ -881,7 +955,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             <button
               type="button"
               onClick={disconnectBridge}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-200 whitespace-nowrap shrink-0 hover:bg-red-500/20"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-200 whitespace-nowrap shrink-0 hover:bg-red-500/20 cursor-pointer"
             >
               <Unplug className="h-3.5 w-3.5" />
               <span>Kes</span>
@@ -891,13 +965,13 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
       </header>
 
       {/* Mobile Tab Switcher */}
-      <div className="border-b border-white/[0.08] bg-[#17181A] px-3 py-1.5 lg:hidden">
-        <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#1E1F20] p-0.5">
+      <div className="border-b border-white/[0.08] bg-[#16171A] px-3 py-1.5 lg:hidden">
+        <div className="grid grid-cols-2 gap-1 rounded-xl bg-[#18191D] p-0.5">
           <button
             type="button"
             onClick={() => setMobilePane('screen')}
-            className={`rounded-md py-1.5 text-xs font-medium ${
-              mobilePane === 'screen' ? 'bg-[#A8C7FA] text-[#131314]' : 'text-[#C4C7C5]'
+            className={`rounded-lg py-1.5 text-xs font-medium cursor-pointer ${
+              mobilePane === 'screen' ? 'bg-[#A8C7FA] text-[#111214]' : 'text-[#B8BCC4]'
             }`}
           >
             Ana PC Ekranı
@@ -905,8 +979,8 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
           <button
             type="button"
             onClick={() => setMobilePane('console')}
-            className={`rounded-md py-1.5 text-xs font-medium ${
-              mobilePane === 'console' ? 'bg-[#A8C7FA] text-[#131314]' : 'text-[#C4C7C5]'
+            className={`rounded-lg py-1.5 text-xs font-medium cursor-pointer ${
+              mobilePane === 'console' ? 'bg-[#A8C7FA] text-[#111214]' : 'text-[#B8BCC4]'
             }`}
           >
             Görev & Canlı Akış
@@ -920,12 +994,12 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
         <section
           className={`${
             mobilePane === 'screen' ? 'flex' : 'hidden lg:flex'
-          } min-h-0 flex-col bg-[#131314] p-4`}
+          } min-h-0 flex-col bg-[#111214] p-4`}
         >
           {mode === 'disconnected' ? (
             <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col overflow-y-auto py-4">
               {/* Primary Connection Surface */}
-              <div className="my-auto rounded-2xl border border-white/[0.1] bg-[#1A1B1E] p-6">
+              <div className="my-auto rounded-2xl border border-white/[0.1] bg-[#18191D] p-6">
                 <div className="flex items-start justify-between gap-4">
                   <div>
                     <h2 className="font-display text-lg font-semibold text-white">
@@ -1094,30 +1168,49 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
             </div>
           ) : (
             /* CONNECTED LIVE MAIN PC VIEWPORT */
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0D0E10]">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0B0C0E]">
               {/* Clean Telemetry Header */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#17181A] px-3.5 py-2 text-xs">
-                <div className="flex items-center gap-2 text-[#C4C7C5]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#16171A] px-3.5 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-[#B8BCC4]">
                   <span className="font-medium text-white">Canlı Masaüstü</span>
                   <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums text-[#9AA0A6]">
+                  <span className="font-mono tabular-nums text-[#868A94]">
                     {screenSize.width}×{screenSize.height}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums text-[#9AA0A6]">
+                  <span className="font-mono tabular-nums text-[#868A94]">
                     Hamle {stepCount}
                   </span>
+                  {lastScreenDiffPct !== null ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums text-[#868A94]">
+                        Değişim %{lastScreenDiffPct.toFixed(1)}
+                      </span>
+                    </>
+                  ) : null}
                   <span aria-hidden="true">·</span>
-                  <span className="text-[#9AA0A6]">Türkçe Q</span>
+                  <span className="text-[#868A94]">Türkçe Q</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void captureMainPcScreen().catch(() => {})}
-                  className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#1E1F20] px-2.5 py-1 text-[11px] font-medium text-[#E3E3E3] hover:bg-white/[0.08]"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  <span>Ekranı Yenile</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void testVoiceFeedback()}
+                    disabled={testingVoice}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[#18191D] px-2.5 py-1 text-[11px] font-medium text-[#EAECEF] hover:bg-[#22242A] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Volume2 className="h-3 w-3 text-[#A8C7FA]" />
+                    <span>{testingVoice ? 'Seslendiriliyor...' : 'Sesi Test Et'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void captureMainPcScreen().catch(() => {})}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[#18191D] px-2.5 py-1 text-[11px] font-medium text-[#EAECEF] hover:bg-[#22242A] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Ekranı Yenile</span>
+                  </button>
+                </div>
               </div>
 
               {/* Screen Surface */}
@@ -1176,24 +1269,29 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
         <aside
           className={`${
             mobilePane === 'console' ? 'flex' : 'hidden lg:flex'
-          } min-h-0 flex-col border-l border-white/[0.08] bg-[#17181A]`}
+          } min-h-0 flex-col border-l border-white/[0.08] bg-[#16171A]`}
         >
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
             {/* Active Autonomous Goal */}
             {understoodGoal ? (
-              <div className="rounded-xl border border-white/[0.1] bg-[#1E1F20] p-3.5">
+              <div className="rounded-xl border border-white/[0.1] bg-[#18191D] p-3.5">
                 <div className="flex items-center justify-between gap-2 text-xs text-[#A8C7FA]">
                   <span className="font-semibold">Aktif Görev</span>
-                  <span className="font-mono tabular-nums text-[#9AA0A6]">
+                  <span className="font-mono tabular-nums text-[#868A94]">
                     Hamle {stepCount}
                   </span>
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-white">{understoodGoal}</p>
+                {scratchpadNote && (
+                  <p className="mt-2 border-t border-white/[0.08] pt-2 text-[11px] leading-relaxed text-[#B8BCC4]">
+                    {scratchpadNote}
+                  </p>
+                )}
               </div>
             ) : (
-              <div className="rounded-xl border border-white/[0.08] bg-[#1E1F20] p-3.5">
+              <div className="rounded-xl border border-white/[0.08] bg-[#18191D] p-3.5">
                 <p className="text-xs font-semibold text-white">Hazır Komutlar</p>
-                <p className="mt-1 text-xs leading-relaxed text-[#9AA0A6]">
+                <p className="mt-1 text-xs leading-relaxed text-[#868A94]">
                   Yapay zeka nasıl yapacağını kendi belirler, fareyi gerçekçi biçimde ilerleterek
                   işi tamamlar ve bitince sesli olarak &ldquo;Bitti Efendim!&rdquo; der.
                 </p>
@@ -1208,7 +1306,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                           void startMission(cmd);
                         }
                       }}
-                      className="block w-full rounded-lg border border-white/[0.08] bg-[#131314] px-3 py-2 text-left text-xs text-[#C4C7C5] transition-colors hover:border-[#A8C7FA]/40 hover:text-white"
+                      className="block w-full rounded-xl border border-white/[0.08] bg-[#111214] px-3 py-2 text-left text-xs text-[#B8BCC4] transition-colors hover:border-[#A8C7FA]/40 hover:bg-[#22242A]/50 hover:text-white cursor-pointer"
                     >
                       {cmd}
                     </button>
@@ -1219,7 +1317,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
 
             {/* Action Log Stream */}
             {logs.length > 0 && (
-              <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.08] bg-[#1B1C1E]">
+              <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.08] bg-[#18191D]">
                 {logs.map((entry) => (
                   <div key={entry.id} className="px-3 py-2.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
@@ -1238,26 +1336,27 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                       >
                         {entry.title}
                       </span>
-                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-[#8E918F]">
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-[#868A94]">
                         {entry.time}
                       </span>
                     </div>
                     {entry.detail && (
-                      <p className="mt-1 leading-relaxed text-[#C4C7C5]">{entry.detail}</p>
+                      <p className="mt-1 leading-relaxed text-[#B8BCC4]">{entry.detail}</p>
                     )}
                     {entry.meta && (
-                      <div className="mt-1 font-mono text-[10px] tabular-nums text-[#8E918F]">
+                      <div className="mt-1 font-mono text-[10px] tabular-nums text-[#868A94]">
                         {entry.meta}
                       </div>
                     )}
                   </div>
                 ))}
+                <div ref={logsEndRef} />
               </div>
             )}
           </div>
 
           {/* Bottom Command Composer */}
-          <div className="border-t border-white/[0.08] bg-[#17181A] p-3.5">
+          <div className="border-t border-white/[0.08] bg-[#16171A] p-3.5">
             <label htmlFor="pc-command-input" className="sr-only">
               Ana PC komutu
             </label>
@@ -1279,7 +1378,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                   ? 'Ana PC’de ne yapılmasını istiyorsun? Yaz ve Başlat’a bas...'
                   : 'Önce soldan Ana PC köprüsüne bağlanın...'
               }
-              className="w-full resize-none rounded-xl border border-white/[0.12] bg-[#1E1F20] px-3 py-2.5 text-sm text-white placeholder-[#8E918F] focus:border-[#A8C7FA] focus:outline-none"
+              className="w-full resize-none rounded-xl border border-white/[0.12] bg-[#18191D] px-3 py-2.5 text-sm text-white placeholder-[#868A94] focus:border-[#A8C7FA] focus:outline-none"
             />
 
             <div className="mt-2.5 flex items-center justify-between gap-2">
@@ -1292,7 +1391,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                         pausedRef.current = true;
                         setRunStatus('paused');
                       }}
-                      className="inline-flex items-center gap-1 rounded-lg border border-white/[0.12] bg-[#1E1F20] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-white/[0.08]"
+                      className="inline-flex items-center gap-1 rounded-xl border border-white/[0.12] bg-[#18191D] px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#22242A] whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <Pause className="h-3.5 w-3.5" />
                       <span>Duraklat</span>
@@ -1300,7 +1399,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                     <button
                       type="button"
                       onClick={stopMission}
-                      className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/20"
+                      className="inline-flex items-center gap-1 rounded-xl border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/20 whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <Square className="h-3.5 w-3.5" />
                       <span>Durdur</span>
@@ -1315,7 +1414,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                       pausedRef.current = false;
                       setRunStatus('running');
                     }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200"
+                    className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Play className="h-3.5 w-3.5" />
                     <span>Devam Et</span>
@@ -1327,7 +1426,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                 type="button"
                 disabled={mode !== 'connected' || isRunning || commandInput.trim().length < 2}
                 onClick={() => void startMission()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#A8C7FA] px-4 py-2 text-xs font-semibold text-[#131314] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#A8C7FA] px-4 py-2 text-xs font-semibold text-[#111214] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {isRunning ? (
                   <>

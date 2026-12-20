@@ -7,14 +7,14 @@
     --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
 
-    --rj-canvas: #131314;
-    --rj-sidebar: #1E1F20;
-    --rj-surface: #1E1F20;
-    --rj-elevated: #282A2C;
-    --rj-hover: #333537;
-    --rj-text: #E3E3E3;
-    --rj-muted: #C4C7C5;
-    --rj-subtle: #8E918F;
+    --rj-canvas: #111214;
+    --rj-sidebar: #16171A;
+    --rj-surface: #18191D;
+    --rj-elevated: #22242A;
+    --rj-hover: #2B2D34;
+    --rj-text: #EAECEF;
+    --rj-muted: #B8BCC4;
+    --rj-subtle: #868A94;
     --rj-border: rgba(255, 255, 255, 0.08);
     --rj-accent: #A8C7FA;
     --rj-accent-strong: #7CACF8;
@@ -25,22 +25,44 @@
     font-family: var(--font-sans);
     background-color: var(--rj-canvas);
     color: var(--rj-text);
+    letter-spacing: 0.005em;
   }
 
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
+    letter-spacing: -0.02em;
+    text-wrap: balance;
   }
 
   code, pre, .font-mono {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--rj-accent);
+    outline-offset: 2px;
   }
 }
 
 .rj-greeting-gradient {
-  background: linear-gradient(90deg, #4285F4 0%, #9B72CB 50%, #D96570 100%);
+  background: linear-gradient(96deg, #74A8FF 0%, #A98BFF 48%, #EC7D93 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+}
+
+.rj-canvas-ambient {
+  background-image: radial-gradient(
+    ellipse 68% 42% at 50% 8%,
+    rgba(116, 168, 255, 0.08) 0%,
+    rgba(169, 139, 255, 0.03) 45%,
+    transparent 100%
+  );
 }
 
 @keyframes rj-spark-spin {
@@ -75,10 +97,10 @@
   animation: rj-loader-bar 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-/* Smooth Gemini-style scrollbars */
+/* Smooth modern scrollbars */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -91,7 +113,7 @@
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(168, 199, 250, 0.4);
+  background: rgba(168, 199, 250, 0.38);
 }
 
 @media (prefers-reduced-motion: reduce) {

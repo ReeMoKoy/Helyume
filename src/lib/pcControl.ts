@@ -22,6 +22,7 @@ export interface DesktopAction {
   x2?: number;
   y2?: number;
   text?: string;
+  replace?: boolean;
   key?: string;
   keys?: string[];
   dy?: number;
@@ -45,7 +46,7 @@ export interface DesktopAgentLogEntry {
   meta?: string;
 }
 
-export const DESKTOP_AGENT_VERSION = '5.0';
+export const DESKTOP_AGENT_VERSION = '5.1';
 export const DEFAULT_AGENT_WS_URL = 'ws://127.0.0.1:8765';
 export const DEFAULT_OWNER_RESUME_DELAY_SEC = 0;
 export const DELAY_OPTIONS = [0, 2, 4] as const;
@@ -193,7 +194,8 @@ export function sanitizeDesktopAction(raw: unknown): DesktopAction {
     if (!text) {
       return { type: 'wait', ms: 350, reason: 'Yazılacak metin bekleniyor' };
     }
-    return { type, text, reason };
+    const replace = Boolean(rec.replace);
+    return replace ? { type, text, replace: true, reason } : { type, text, reason };
   }
 
   if (type === 'key') {
@@ -224,6 +226,17 @@ export function sanitizeDesktopAction(raw: unknown): DesktopAction {
   if (type === 'scroll') {
     const rawDy = typeof rec.dy === 'number' ? rec.dy : Number(rec.dy);
     const dy = Number.isFinite(rawDy) ? Math.max(-1200, Math.min(1200, Math.round(rawDy))) : -300;
+    const hasX = rec.x !== undefined && rec.x !== null && Number.isFinite(Number(rec.x));
+    const hasY = rec.y !== undefined && rec.y !== null && Number.isFinite(Number(rec.y));
+    if (hasX && hasY) {
+      return {
+        type,
+        x: clampNormCoord(rec.x, 500),
+        y: clampNormCoord(rec.y, 500),
+        dy,
+        reason,
+      };
+    }
     return { type, dy, reason };
   }
 
@@ -333,10 +346,10 @@ export function generateDesktopAgentPythonScript(defaultResumeDelaySec = 0): str
   return `#!/usr/bin/env python3
 """
 RJ-Helyume Ana PC Köprüsü v${DESKTOP_AGENT_VERSION}
-- Windows Yüksek DPI (125%/150%/200%) tam piksel hizalaması
-- Pure Win32 SendInput UTF-16 Unicode Türkçe Q klavye
-- Yumuşak gerçek fare hareketi (moveTo easeOutQuad) ve oyun/masaüstü sürükleme
-- Masaüstü üstünde yüzen yuvarlak "Helyume" durum göstergesi (Tkinter HUD)
+- 1600x900 AI Görüş Karesi: 0..1000 koordinat ızgarası + cetvel + imleç nişangahı
+- Değişim Ölçümü (screenDiffPct): Tıklamaların işe yarayıp yaramadığını anında algılar
+- Windows Yüksek DPI tam piksel hizalaması ve pure Win32 UTF-16 Türkçe Q (Enter/Tab/Replace destekli)
+- Yumuşak gerçek fare hareketi (moveTo easeOutQuad) ve sağ-alt köşede engellemeyen Helyume HUD
 - Görev bitince PC hoparlöründen sesli "Bitti Efendim!" bildirimi
 """
 
@@ -349,6 +362,7 @@ import json
 import math
 import platform
 import queue
+import re
 import secrets
 import subprocess
 import sys
@@ -357,7 +371,7 @@ import time
 
 try:
     import mss
-    from PIL import Image
+    from PIL import Image, ImageChops, ImageDraw, ImageFont
     import pyautogui
     from pynput import keyboard as pynput_keyboard
     from pynput import mouse as pynput_mouse
@@ -406,6 +420,7 @@ EXECUTOR = ThreadPoolExecutor(max_workers=2)
 last_human_input_ts = 0.0
 ai_acting_until = 0.0
 last_mouse_pos = None
+prev_diff_thumb = None
 
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
@@ -457,18 +472,20 @@ class HelyumeOverlay:
                 except Exception:
                     pass
 
-            win_w = 270
-            win_h = 148
+            win_w = 216
+            win_h = 132
             sw = root.winfo_screenwidth()
-            x0 = max(12, (sw - win_w) // 2)
-            root.geometry(f"{win_w}x{win_h}+{x0}+10")
+            sh = root.winfo_screenheight()
+            x0 = max(12, sw - win_w - 18)
+            y0 = max(12, sh - win_h - 62)
+            root.geometry(f"{win_w}x{win_h}+{x0}+{y0}")
 
             canvas = tk.Canvas(root, width=win_w, height=win_h, bg=bg_key, highlightthickness=0)
             canvas.pack(fill="both", expand=True)
 
             cx = win_w // 2
-            cy = 40
-            r = 34
+            cy = 35
+            r = 29
             glow = canvas.create_oval(
                 cx - r - 3, cy - r - 3, cx + r + 3, cy + r + 3,
                 fill="#161820", outline="#A8C7FA", width=3
@@ -479,21 +496,21 @@ class HelyumeOverlay:
             )
             canvas.create_text(
                 cx, cy, text="Helyume", fill="#FFFFFF",
-                font=("Segoe UI", 10, "bold")
+                font=("Segoe UI", 9, "bold")
             )
 
-            # Rounded status card under circle
+            # Compact status card under circle (bottom-right corner)
             pill_bg = canvas.create_rectangle(
-                14, 84, win_w - 14, 138,
+                10, 72, win_w - 10, 124,
                 fill="#15171E", outline="#2E3648", width=1
             )
             status_txt = canvas.create_text(
-                win_w // 2, 111,
+                win_w // 2, 98,
                 text="Bağlantı bekleniyor...",
                 fill="#E3E3E3",
-                width=win_w - 44,
+                width=win_w - 30,
                 justify="center",
-                font=("Segoe UI", 9)
+                font=("Segoe UI", 8)
             )
 
             drag_state = {"x": 0, "y": 0}
@@ -579,10 +596,10 @@ def speak_turkish_async(text: str, audio_b64: str = ""):
     threading.Thread(target=_runner, daemon=True).start()
 
 
-def send_unicode_text_win32(text: str):
-    if not text:
+def _send_unicode_segment_win32(segment: str):
+    if not segment:
         return
-    utf16_bytes = text.encode("utf-16-le")
+    utf16_bytes = segment.encode("utf-16-le")
     code_units = [
         int.from_bytes(utf16_bytes[i : i + 2], "little")
         for i in range(0, len(utf16_bytes), 2)
@@ -608,7 +625,24 @@ def send_unicode_text_win32(text: str):
         )
         ctypes.windll.user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(INPUT))
         ctypes.windll.user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(INPUT))
-        time.sleep(0.008)
+        time.sleep(0.002)
+
+
+def send_unicode_text_win32(text: str):
+    if not text:
+        return
+    normalized = text.replace("\\r\\n", "\\n").replace("\\r", "\\n")
+    lines = normalized.split("\\n")
+    for line_idx, line in enumerate(lines):
+        if line_idx > 0:
+            pyautogui.press("enter")
+            time.sleep(0.03)
+        parts = line.split("\\t")
+        for part_idx, part in enumerate(parts):
+            if part_idx > 0:
+                pyautogui.press("tab")
+                time.sleep(0.02)
+            _send_unicode_segment_win32(part)
 
 
 def mark_human_input():
@@ -666,12 +700,67 @@ def to_screen_xy(norm_x, norm_y, w, h):
     return x, y
 
 
+def _load_overlay_font():
+    try:
+        return ImageFont.load_default(size=15)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def annotate_ai_frame(base_img: Image.Image, cursor_nx: int, cursor_ny: int) -> Image.Image:
+    rgba = base_img.convert("RGBA")
+    overlay = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    iw, ih = rgba.size
+    font = _load_overlay_font()
+
+    # Crisp 0..1000 grid + dark edge ruler labels for high-precision UI aiming
+    for step in range(100, 1000, 100):
+        px = int((step / 1000.0) * iw)
+        py = int((step / 1000.0) * ih)
+        is_major = step % 200 == 0
+        line_col = (56, 189, 248, 70) if is_major else (56, 189, 248, 30)
+        draw.line([(px, 0), (px, ih)], fill=line_col, width=1)
+        draw.line([(0, py), (iw, py)], fill=line_col, width=1)
+
+        label = str(step)
+        # Top edge X ruler pill
+        draw.rectangle([max(0, px - 18), 2, min(iw - 1, px + 18), 20], fill=(10, 14, 22, 195))
+        draw.text((max(2, px - 13), 3), label, fill=(186, 230, 253, 245), font=font)
+        # Left edge Y ruler pill
+        draw.rectangle([2, max(0, py - 10), 40, min(ih - 1, py + 10)], fill=(10, 14, 22, 195))
+        draw.text((5, max(1, py - 9)), label, fill=(186, 230, 253, 245), font=font)
+
+    # Bright cyan cursor crosshair at exact current mouse position
+    cx = clamp(round((cursor_nx / 1000.0) * iw), 0, iw - 1)
+    cy = clamp(round((cursor_ny / 1000.0) * ih), 0, ih - 1)
+    draw.ellipse([cx - 12, cy - 12, cx + 12, cy + 12], outline=(34, 211, 238, 240), width=2)
+    draw.line([(cx - 18, cy), (cx + 18, cy)], fill=(34, 211, 238, 240), width=2)
+    draw.line([(cx, cy - 18), (cx, cy + 18)], fill=(34, 211, 238, 240), width=2)
+
+    return Image.alpha_composite(rgba, overlay).convert("RGB")
+
+
+def compute_screen_diff_pct(img: Image.Image) -> float:
+    global prev_diff_thumb
+    thumb = img.convert("L").resize((160, 90), Image.Resampling.BILINEAR)
+    if prev_diff_thumb is None:
+        prev_diff_thumb = thumb
+        return 100.0
+    diff = ImageChops.difference(thumb, prev_diff_thumb)
+    prev_diff_thumb = thumb
+    hist = diff.histogram()
+    total_px = 160 * 90
+    changed_px = sum(hist[14:])
+    return round((changed_px / max(1, total_px)) * 100.0, 2)
+
+
 def capture_screen_sync():
     with mss.mss() as sct:
         monitor = sct.monitors[1]
         raw = sct.grab(monitor)
-        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        w, h = img.size
+        full_img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        w, h = full_img.size
         try:
             cx, cy = pyautogui.position()
             cursor_nx = round(max(0, min(1000, (cx / max(1, w)) * 1000)))
@@ -679,17 +768,32 @@ def capture_screen_sync():
         except Exception:
             cursor_nx, cursor_ny = 500, 500
 
-        img.thumbnail((1280, 720), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=68, optimize=True)
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        diff_pct = compute_screen_diff_pct(full_img)
+
+        # Clean preview frame for web UI
+        preview_img = full_img.copy()
+        preview_img.thumbnail((1280, 720), Image.Resampling.LANCZOS)
+        preview_buf = io.BytesIO()
+        preview_img.save(preview_buf, format="JPEG", quality=72, optimize=True)
+        b64_preview = base64.b64encode(preview_buf.getvalue()).decode("ascii")
+
+        # Sharp 1600x900 grid + crosshair frame for Gemini Vision
+        ai_base = full_img.copy()
+        ai_base.thumbnail((1600, 900), Image.Resampling.LANCZOS)
+        ai_annotated = annotate_ai_frame(ai_base, cursor_nx, cursor_ny)
+        ai_buf = io.BytesIO()
+        ai_annotated.save(ai_buf, format="JPEG", quality=80, optimize=True)
+        b64_ai = base64.b64encode(ai_buf.getvalue()).decode("ascii")
+
         return {
             "type": "screenshot",
             "width": w,
             "height": h,
             "cursorX": cursor_nx,
             "cursorY": cursor_ny,
-            "imageBase64": b64,
+            "screenDiffPct": diff_pct,
+            "imageBase64": b64_preview,
+            "aiImageBase64": b64_ai,
         }
 
 
@@ -697,7 +801,11 @@ def type_unicode_text(text: str):
     if IS_WINDOWS:
         send_unicode_text_win32(text)
     else:
-        pyautogui.write(text, interval=0.015)
+        normalized = text.replace("\\r\\n", "\\n").replace("\\r", "\\n")
+        for line_idx, line in enumerate(normalized.split("\\n")):
+            if line_idx > 0:
+                pyautogui.press("enter")
+            pyautogui.write(line, interval=0.012)
 
 
 def press_single_key(key_name: str):
@@ -750,7 +858,13 @@ def execute_action_sync(action: dict) -> dict:
             pyautogui.mouseUp(button="left")
         elif atype == "type":
             text = str(action.get("text", ""))
-            ai_acting_until = time.monotonic() + max(1.0, len(text) * 0.02 + 0.6)
+            replace_existing = bool(action.get("replace", False))
+            ai_acting_until = time.monotonic() + max(1.0, len(text) * 0.015 + 0.8)
+            if replace_existing:
+                pyautogui.hotkey("ctrl", "a")
+                time.sleep(0.05)
+                pyautogui.press("backspace")
+                time.sleep(0.05)
             type_unicode_text(text)
         elif atype == "key":
             press_single_key(str(action.get("key", "enter")))
@@ -767,6 +881,9 @@ def execute_action_sync(action: dict) -> dict:
                 pyautogui.hotkey(*keys)
         elif atype == "scroll":
             dy = int(action.get("dy", -300))
+            if action.get("x") is not None and action.get("y") is not None:
+                sx, sy = to_screen_xy(action.get("x", 500), action.get("y", 500), w, h)
+                pyautogui.moveTo(sx, sy, duration=0.22, tween=pyautogui.easeOutQuad)
             pyautogui.scroll(dy)
         elif atype == "wait":
             ms = max(150, min(4000, int(action.get("ms", 550))))

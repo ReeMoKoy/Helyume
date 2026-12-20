@@ -64,8 +64,8 @@ export function ComposerModelSelector({
 
   const triggerClasses =
     variant === 'composer'
-      ? 'inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium text-[#C4C7C5] hover:bg-[#333537] hover:text-[#E3E3E3] transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer'
-      : 'inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13.5px] font-medium text-[#C4C7C5] hover:bg-[#282A2C] hover:text-[#E3E3E3] transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer';
+      ? 'inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#111214] px-2.5 py-1 text-[12.5px] font-medium text-[#EAECEF] hover:bg-[#22242A] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer'
+      : 'inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#18191D] px-3 py-1.5 text-[13px] font-medium text-[#EAECEF] hover:bg-[#22242A] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer';
 
   const menuPosition =
     direction === 'up' ? 'bottom-full mb-2' : 'top-full mt-2';
@@ -82,7 +82,7 @@ export function ComposerModelSelector({
         onClick={() => setOpen((prev) => !prev)}
         className={triggerClasses}
       >
-        <span>{variant === 'composer' ? activeConfig.shortLabel : activeConfig.shortLabel}</span>
+        <span>{activeConfig.shortLabel}</span>
         <ChevronDown
           className={`w-3.5 h-3.5 opacity-80 transition-transform ${open ? 'rotate-180' : ''}`}
           aria-hidden="true"
@@ -93,7 +93,7 @@ export function ComposerModelSelector({
         <div
           role="listbox"
           aria-label="RJ-Helyume modülleri"
-          className={`absolute ${menuPosition} ${menuAlign} z-50 w-[268px] rounded-2xl bg-[#282A2C] border border-white/10 p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.55)]`}
+          className={`absolute ${menuPosition} ${menuAlign} z-50 w-[276px] rounded-2xl bg-[#1C1E23] border border-white/12 p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.6)]`}
         >
           {HELYUME_MODELS.map((model) => {
             const unlocked = isModelUnlockedForUser(model.id, isAuthenticated);

@@ -1,18 +1,19 @@
 import {
+  ArrowUpRight,
   Code2,
   Compass,
+  LayoutGrid,
   Lightbulb,
   LogIn,
   Menu,
   Monitor,
   PenLine,
-  Users,
   Video,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { AppsStudioView } from './components/AppsStudioView';
 import { AuthModal, type AuthModalMode } from './components/AuthModal';
-import { CommunityQuestionsView } from './components/CommunityQuestionsView';
 import { Composer } from './components/Composer';
 import { HelyumeLoginView } from './components/HelyumeLoginView';
 import { RJLogo } from './components/HelyumeLogo';
@@ -72,24 +73,28 @@ function createId(prefix: string): string {
 const QUICK_STARTERS = [
   {
     id: 'code',
+    kicker: 'Kodlama',
     label: 'Kod yaz ve açıkla',
     prompt: 'TypeScript ile temiz bir debounce fonksiyonu yaz ve nasıl çalıştığını kısaca açıkla.',
     icon: Code2,
   },
   {
     id: 'plan',
+    kicker: 'Strateji',
     label: 'Haftalık plan oluştur',
     prompt: 'Günde 2 saat ayırarak React öğrenmek için 6 maddelik pratik bir çalışma planı hazırla.',
     icon: Compass,
   },
   {
     id: 'idea',
+    kicker: 'Üretim',
     label: 'Yeni fikirler üret',
     prompt: 'Günlük hayatı kolaylaştıran 5 yaratıcı web uygulaması fikri öner.',
     icon: Lightbulb,
   },
   {
     id: 'write',
+    kicker: 'İletişim',
     label: 'Metni düzenle',
     prompt: 'Yeni bir proje fikrini ekip arkadaşlarıma kısaca anlatan profesyonel bir mesaj taslağı yaz.',
     icon: PenLine,
@@ -103,6 +108,9 @@ export default function App() {
   const [verifiedGmail, setVerifiedGmail] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppSectionTab>('chat');
+  const [pcControlInitialCommand, setPcControlInitialCommand] = useState<string | undefined>(
+    undefined
+  );
   const [conversations, setConversations] = useState<Conversation[]>(() => loadConversations());
   const [activeId, setActiveId] = useState<string | null>(null);
   const [loadingConvId, setLoadingConvId] = useState<string | null>(null);
@@ -263,6 +271,17 @@ export default function App() {
 
   const handleSelectTabWithLoader = (nextTab: AppSectionTab) => {
     setIsMobileSidebarOpen(false);
+    if (nextTab === 'pc-control') {
+      if (streamingConvId) {
+        abortRef.current?.abort();
+        setStreamingConvId(null);
+      }
+      if (!isPcControlModel(selectedModel)) {
+        setSelectedModel(PC_CONTROL_MODEL);
+      }
+    } else if (isPcControlModel(selectedModel)) {
+      setSelectedModel(GUEST_HELYUME_MODEL);
+    }
     if (nextTab === activeTab) return;
     navigateWithLoader(() => {
       setActiveTab(nextTab);
@@ -733,12 +752,31 @@ export default function App() {
     });
   };
 
-  const handleAskCommunityQuestionInAi = (questionPrompt: string) => {
+  const handleLaunchAppInPlayground = (promptText: string) => {
+    const clean = promptText.trim();
     navigateWithLoader(() => {
       const freshConvId = createId('conv');
       setActiveId(null);
+      if (isPcControlModel(selectedModel)) {
+        setSelectedModel(GUEST_HELYUME_MODEL);
+      }
       setActiveTab('chat');
-      void runPrompt(questionPrompt, freshConvId);
+      if (clean) {
+        void runPrompt(clean, freshConvId);
+      }
+    });
+  };
+
+  const handleLaunchAppInPcControl = (promptText: string) => {
+    const clean = promptText.trim();
+    if (streamingConvId) {
+      abortRef.current?.abort();
+      setStreamingConvId(null);
+    }
+    setPcControlInitialCommand(clean || undefined);
+    setSelectedModel(PC_CONTROL_MODEL);
+    navigateWithLoader(() => {
+      setActiveTab('pc-control');
     });
   };
 
@@ -829,8 +867,8 @@ export default function App() {
     (!activeConversation || activeConversation.messages.length === 0);
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-[#131314] text-[#E3E3E3]">
-      {/* Gemini-style collapsible LEFT sidebar */}
+    <div className="flex h-dvh w-full overflow-hidden bg-[#111214] text-[#EAECEF]">
+      {/* Collapsible LEFT sidebar */}
       <Sidebar
         isOpen={isSidebarOpen}
         isMobileOpen={isMobileSidebarOpen}
@@ -849,28 +887,28 @@ export default function App() {
       />
 
       {/* Right Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col h-full bg-[#131314]">
-        {/* Slim Gemini-style Top Bar */}
-        <header className="shrink-0 h-14 flex items-center justify-between gap-3 px-3 sm:px-4 bg-[#131314] z-20">
-          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+      <div className="flex min-w-0 flex-1 flex-col h-full bg-[#111214]">
+        {/* Crisp 3-Zone Top Bar */}
+        <header className="shrink-0 h-14 flex items-center justify-between gap-4 border-b border-white/[0.06] px-3 sm:px-5 bg-[#111214]/95 backdrop-blur-sm z-20">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <button
               type="button"
               onClick={handleToggleSidebar}
               aria-label="Kenar çubuğunu aç veya kapat"
-              className="w-9 h-9 rounded-full flex items-center justify-center text-[#C4C7C5] hover:bg-[#282A2C] hover:text-[#E3E3E3] transition-colors shrink-0 cursor-pointer"
+              className="w-9 h-9 rounded-xl flex items-center justify-center text-[#B8BCC4] hover:bg-[#22242A] hover:text-white transition-colors shrink-0 cursor-pointer"
             >
-              <Menu className="w-5 h-5" />
+              <Menu className="w-4.5 h-4.5" />
             </button>
 
             <button
               type="button"
               onClick={handleNewChat}
-              className={`inline-flex items-center gap-2 rounded-full px-2 py-1 hover:bg-[#282A2C]/60 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center gap-2 rounded-xl px-2 py-1 hover:bg-[#22242A]/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 isSidebarOpen ? 'md:hidden' : ''
               }`}
             >
               <RJLogo className="w-5 h-5 block shrink-0" />
-              <span className="font-display text-[17px] font-medium tracking-tight text-[#E3E3E3]">
+              <span className="font-display text-[16.5px] font-semibold tracking-tight text-white">
                 RJ-Helyume
               </span>
             </button>
@@ -888,33 +926,37 @@ export default function App() {
               />
             </div>
 
-            {activeTab === 'chat' && activeConversation ? (
-              <span className="hidden lg:inline-block truncate max-w-[260px] text-[13px] text-[#8E918F] pl-2 border-l border-white/10">
+            {activeTab === 'apps' ? (
+              <span className="hidden lg:inline-block text-[13px] text-[#868A94] pl-2.5 border-l border-white/10">
+                Apps
+              </span>
+            ) : activeTab === 'chat' && activeConversation ? (
+              <span className="hidden lg:inline-block truncate max-w-[260px] text-[13px] text-[#868A94] pl-2.5 border-l border-white/10">
                 {activeConversation.title}
               </span>
             ) : null}
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => handleSelectTabWithLoader('community')}
-              aria-current={activeTab === 'community' ? 'page' : undefined}
-              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'community'
-                  ? 'bg-[#282A2C] text-[#A8C7FA]'
-                  : 'text-[#C4C7C5] hover:bg-[#282A2C] hover:text-[#E3E3E3]'
+              onClick={() => handleSelectTabWithLoader(activeTab === 'apps' ? 'chat' : 'apps')}
+              aria-current={activeTab === 'apps' ? 'page' : undefined}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'apps'
+                  ? 'bg-[#22242A] text-[#A8C7FA]'
+                  : 'text-[#B8BCC4] hover:bg-[#22242A] hover:text-white'
               }`}
             >
-              <Users className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>Topluluk</span>
+              <LayoutGrid className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Apps</span>
             </button>
 
             <button
               type="button"
               onClick={() => setIsLiveOpen(true)}
               aria-label="Canlı görüşmeyi başlat"
-              className="hidden sm:inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium text-[#C4C7C5] hover:bg-[#282A2C] hover:text-[#E3E3E3] transition-colors whitespace-nowrap cursor-pointer"
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[13px] font-medium text-[#B8BCC4] hover:bg-[#22242A] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Video className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>Canlı</span>
@@ -925,21 +967,21 @@ export default function App() {
                 type="button"
                 onClick={() => handleSelectTabWithLoader('login')}
                 aria-label="Hesap ayarları"
-                className="inline-flex items-center gap-2 rounded-full pl-1 pr-2.5 py-1 hover:bg-[#282A2C] transition-colors shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-2 rounded-xl pl-1.5 pr-2.5 py-1 hover:bg-[#22242A] transition-colors shrink-0 cursor-pointer"
               >
                 {user.photoURL ? (
                   <img
                     src={user.photoURL}
                     alt={userLabel}
                     referrerPolicy="no-referrer"
-                    className="w-7 h-7 rounded-full object-cover"
+                    className="w-7 h-7 rounded-lg object-cover"
                   />
                 ) : (
-                  <span className="w-7 h-7 rounded-full bg-[#A8C7FA] text-[#062E6F] flex items-center justify-center text-xs font-semibold">
+                  <span className="w-7 h-7 rounded-lg bg-[#A8C7FA] text-[#062E6F] flex items-center justify-center text-xs font-semibold">
                     {userLabel[0]?.toUpperCase() ?? 'R'}
                   </span>
                 )}
-                <span className="hidden md:inline max-w-[110px] truncate text-[13px] font-medium text-[#E3E3E3]">
+                <span className="hidden md:inline max-w-[110px] truncate text-[13px] font-medium text-[#EAECEF]">
                   {userLabel}
                 </span>
               </button>
@@ -947,7 +989,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAuthModalMode('login')}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#A8C7FA] hover:bg-[#C2D7FC] text-[#062E6F] px-3.5 py-1.5 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#A8C7FA] hover:bg-[#C2D7FC] text-[#062E6F] px-3.5 py-1.5 text-[13px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <LogIn className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span>Giriş yap</span>
@@ -961,11 +1003,12 @@ export default function App() {
           ref={scrollContainerRef}
           className={`relative flex-1 ${
             activeTab === 'pc-control' ? 'overflow-hidden' : 'overflow-y-auto'
-          }`}
+          } ${isChatEmpty ? 'rj-canvas-ambient' : ''}`}
         >
           {activeTab === 'pc-control' ? (
             isPcControlModel(effectiveSelectedModel) ? (
               <RemotePcControlView
+                initialCommand={pcControlInitialCommand}
                 onBackToChat={() => {
                   setSelectedModel(GUEST_HELYUME_MODEL);
                   setActiveTab('chat');
@@ -973,13 +1016,13 @@ export default function App() {
               />
             ) : (
               <div className="mx-auto flex min-h-full w-full max-w-lg flex-col items-center justify-center px-6 py-12 text-center">
-                <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#1E1F20] border border-white/10 text-[#A8C7FA]">
+                <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#18191D] border border-white/10 text-[#A8C7FA]">
                   <Monitor className="w-7 h-7" />
                 </div>
                 <h1 className="font-display text-2xl sm:text-3xl font-medium text-[#F1F3F4]">
                   Önce RJ-Helyume Control modelini seç
                 </h1>
-                <p className="mt-2.5 text-sm leading-relaxed text-[#C4C7C5]">
+                <p className="mt-2.5 text-sm leading-relaxed text-[#B8BCC4]">
                   Uzaktan PC kontrolünü başlatmak için yukarıdaki model menüsünden{' '}
                   <strong className="text-[#F1F3F4]">RJ-Helyume Control</strong> seçeneğini
                   aktif etmen gerekiyor.
@@ -988,7 +1031,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => handleModelChange(PC_CONTROL_MODEL)}
-                    className="inline-flex items-center gap-2 rounded-full bg-[#A8C7FA] hover:bg-[#C2D7FC] px-5 py-2.5 text-sm font-medium text-[#062E6F] transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-2 rounded-xl bg-[#A8C7FA] hover:bg-[#C2D7FC] px-5 py-2.5 text-sm font-medium text-[#062E6F] transition-colors cursor-pointer"
                   >
                     <Monitor className="w-4 h-4" />
                     <span>RJ-Helyume Control Modelini Seç</span>
@@ -996,18 +1039,18 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setActiveTab('chat')}
-                    className="rounded-full bg-[#1E1F20] hover:bg-[#282A2C] px-4 py-2.5 text-sm font-medium text-[#C4C7C5] transition-colors cursor-pointer"
+                    className="rounded-xl bg-[#18191D] hover:bg-[#22242A] border border-white/[0.08] px-4 py-2.5 text-sm font-medium text-[#B8BCC4] transition-colors cursor-pointer"
                   >
-                    Sohbete Dön
+                    Playground&apos;a Dön
                   </button>
                 </div>
               </div>
             )
-          ) : activeTab === 'community' ? (
-            <CommunityQuestionsView
-              user={user}
-              onAskAi={handleAskCommunityQuestionInAi}
-              onRequireAuth={() => setAuthModalMode('login')}
+          ) : activeTab === 'apps' ? (
+            <AppsStudioView
+              onLaunchPlayground={handleLaunchAppInPlayground}
+              onLaunchPcControl={handleLaunchAppInPcControl}
+              onOpenLive={() => setIsLiveOpen(true)}
             />
           ) : activeTab === 'login' ? (
             <HelyumeLoginView
@@ -1016,21 +1059,24 @@ export default function App() {
               onVerifiedGmail={setVerifiedGmail}
               onSignOut={handleSignOut}
               onGoToChat={() => handleSelectTabWithLoader('chat')}
-              onGoToCommunity={() => handleSelectTabWithLoader('community')}
+              onGoToApps={() => handleSelectTabWithLoader('apps')}
             />
           ) : loadingConvId && loadingConvId === activeId ? (
             <div className="flex min-h-full items-center justify-center px-6 py-12">
-              <p className="text-sm text-[#8E918F]">Sohbet yükleniyor...</p>
+              <p className="text-sm text-[#868A94]">Oturum yükleniyor...</p>
             </div>
           ) : isChatEmpty ? (
-            /* Authentic Gemini Centered Greeting + Prompt Bar + Quick Starter Cards */
-            <div className="mx-auto flex min-h-full w-full max-w-[800px] flex-col items-center justify-center px-4 sm:px-6 py-10">
+            /* Centered AI Studio Playground Prompt Canvas + Starter Grid */
+            <div className="mx-auto flex min-h-full w-full max-w-[820px] flex-col items-center justify-center px-4 sm:px-6 py-10">
               <div className="w-full max-w-[740px] mb-7 sm:mb-8">
-                <h1 className="rj-greeting-gradient inline-block font-display text-4xl sm:text-[52px] font-medium tracking-tight leading-[1.12]">
-                  {userFirstName ? `Merhaba, ${userFirstName}` : 'Merhaba'}
+                <p className="text-xs font-medium text-[#A8C7FA] mb-2">
+                  RJ-Helyume Studio · Playground
+                </p>
+                <h1 className="rj-greeting-gradient inline-block font-display text-4xl sm:text-[50px] font-semibold tracking-tight leading-[1.12]">
+                  {userFirstName ? `Merhaba, ${userFirstName}` : 'Bugün ne inşa edelim?'}
                 </h1>
-                <p className="mt-2 font-display text-2xl sm:text-[32px] font-normal tracking-tight text-[#8E918F]">
-                  Bugün nasıl yardımcı olabilirim?
+                <p className="mt-2 font-display text-xl sm:text-[26px] font-normal tracking-tight text-[#868A94]">
+                  Kodla, analiz et, uygulama başlat veya bilgisayarını yönet.
                 </p>
               </div>
 
@@ -1052,7 +1098,7 @@ export default function App() {
                 variant="centered"
               />
 
-              <div className="mt-6 grid w-full max-w-[740px] grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="mt-5 grid w-full max-w-[740px] grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 {QUICK_STARTERS.map((starter) => {
                   const Icon = starter.icon;
                   return (
@@ -1060,17 +1106,35 @@ export default function App() {
                       key={starter.id}
                       type="button"
                       onClick={() => void runPrompt(starter.prompt)}
-                      className="group flex flex-col justify-between gap-4 rounded-2xl bg-[#1E1F20] hover:bg-[#282A2C] border border-white/[0.05] p-4 text-left transition-colors cursor-pointer"
+                      className="group flex flex-col justify-between gap-4 rounded-xl bg-[#18191D] hover:bg-[#1E2026] border border-white/[0.07] hover:border-white/[0.16] p-4 text-left transition-[background-color,border-color,transform] duration-150 hover:-translate-y-0.5 cursor-pointer"
                     >
-                      <span className="text-[13px] font-medium leading-snug text-[#E3E3E3]">
-                        {starter.label}
-                      </span>
-                      <span className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[#131314] text-[#C4C7C5] group-hover:text-[#A8C7FA] transition-colors self-end">
+                      <div className="space-y-1">
+                        <span className="block text-[11px] font-medium text-[#868A94]">
+                          {starter.kicker}
+                        </span>
+                        <span className="block text-[13.5px] font-medium leading-snug text-[#EAECEF]">
+                          {starter.label}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[#868A94] group-hover:text-[#A8C7FA] transition-colors">
                         <Icon className="w-4 h-4" aria-hidden="true" />
-                      </span>
+                        <ArrowUpRight className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition-opacity" aria-hidden="true" />
+                      </div>
                     </button>
                   );
                 })}
+              </div>
+
+              <div className="mt-4 flex w-full max-w-[740px] items-center justify-between text-xs text-[#868A94]">
+                <span>Hazır uygulama şablonları ve masaüstü otomasyonları için Apps sekmesini aç.</span>
+                <button
+                  type="button"
+                  onClick={() => handleSelectTabWithLoader('apps')}
+                  className="inline-flex items-center gap-1 font-medium text-[#A8C7FA] hover:text-[#C2D7FC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <span>Apps&apos;e Git</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
               </div>
             </div>
           ) : (
