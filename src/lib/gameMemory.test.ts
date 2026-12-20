@@ -156,3 +156,23 @@ test('game-scan and video-summary API handlers reject invalid payloads with 400'
   );
   assert.equal(summaryRes.status, 400);
 });
+
+test('quota helpers distinguish daily Free Tier exhaustion from transient RPM bursts', async () => {
+  const { isDailyQuotaExhaustedError, isQuotaExhaustedError } = await import(
+    '../../server/gemini.ts'
+  );
+  const { resolvePcPresetSettings } = await import('./models.ts');
+
+  const dailyErr = new Error(
+    '429 Rate limit exceeded for model gemini-3-flash (limit: 20 requests per day on Free Tier). Please retry in 12h3m58s.'
+  );
+  const rpmErr = new Error('429 Rate limit exceeded. Please retry in 6s.');
+  const otherErr = new Error('Network reset');
+
+  assert.equal(isQuotaExhaustedError(dailyErr), true);
+  assert.equal(isDailyQuotaExhaustedError(dailyErr), true);
+  assert.equal(isQuotaExhaustedError(rpmErr), true);
+  assert.equal(isDailyQuotaExhaustedError(rpmErr), false);
+  assert.equal(isQuotaExhaustedError(otherErr), false);
+  assert.equal(resolvePcPresetSettings('default').primaryModel, 'gemini-3.1-flash-lite-preview');
+});

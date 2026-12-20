@@ -52,18 +52,34 @@ let cachedAudioClient: { apiKey: string; ai: GoogleGenAI } | null = null;
 const cachedSpeechWav = new Map<string, string>();
 const modelCooldownUntil = new Map<string, number>();
 
+export function isQuotaExhaustedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Rate limit')
+  );
+}
+
+export function isDailyQuotaExhaustedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    isQuotaExhaustedError(msg) &&
+    (/per\s+day/i.test(msg) || /retry\s+in\s+\d+h/i.test(msg))
+  );
+}
+
 function isModelInCooldown(model: string): boolean {
   return (modelCooldownUntil.get(model) ?? 0) > Date.now();
 }
 
 function markModelCooldown(model: string, err: unknown): void {
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  const isQuota =
-    msg.includes('429') ||
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    msg.includes('Rate limit');
-  // Keep cooldown brief so transient bursts recover automatically without locking models out
-  const durationMs = isQuota ? 30_000 : 15_000;
+  const isDaily = isDailyQuotaExhaustedError(msg);
+  const isQuota = isQuotaExhaustedError(msg);
+  // Daily-exhausted Free Tier models (e.g. 20 req/day) are parked for 10 min so we stop
+  // wasting latency retrying them on every single Hay Day turn.
+  const durationMs = isDaily ? 10 * 60_000 : isQuota ? 22_000 : 12_000;
   modelCooldownUntil.set(model, Date.now() + durationMs);
 }
 
@@ -87,11 +103,11 @@ function buildOrderedPcCandidates<
   }
   const healthy = deduped.filter((c) => !isModelInCooldown(c.model));
   const cooled = deduped.filter((c) => isModelInCooldown(c.model));
-  // If every candidate recently failed/rate-limited, try high-availability flash preview / lite first
+  // If every candidate recently failed/rate-limited, try highest-quota lite preview first
   if (healthy.length === 0) {
     const priorityOrder = [
-      FALLBACK_FLASH_MODEL,
       FALLBACK_LITE_PREVIEW_MODEL,
+      FALLBACK_FLASH_MODEL,
       FALLBACK_LITE_MODEL,
     ];
     return [...cooled].sort((a, b) => {
@@ -1137,14 +1153,14 @@ export async function planNextDesktopActions(params: {
       timeoutMs: 12000,
     },
     {
+      model: FALLBACK_LITE_PREVIEW_MODEL,
+      thinkingLevel: 'low' as const,
+      timeoutMs: 11000,
+    },
+    {
       model: FALLBACK_FLASH_MODEL,
       thinkingLevel: inferredPreset === 'max' ? ('medium' as const) : ('low' as const),
       timeoutMs: 12000,
-    },
-    {
-      model: FALLBACK_LITE_PREVIEW_MODEL,
-      thinkingLevel: 'minimal' as const,
-      timeoutMs: 11000,
     },
     {
       model: FALLBACK_LITE_MODEL,
@@ -1645,14 +1661,14 @@ export async function inspectPassiveGameFrame(params: {
       timeoutMs: 13000,
     },
     {
+      model: FALLBACK_LITE_PREVIEW_MODEL,
+      thinkingLevel: 'low' as const,
+      timeoutMs: 11000,
+    },
+    {
       model: FALLBACK_FLASH_MODEL,
       thinkingLevel: 'low' as const,
       timeoutMs: 12000,
-    },
-    {
-      model: FALLBACK_LITE_PREVIEW_MODEL,
-      thinkingLevel: 'minimal' as const,
-      timeoutMs: 11000,
     },
     {
       model: FALLBACK_LITE_MODEL,
@@ -1804,8 +1820,8 @@ export async function summarizeGameplaySession(params: {
   });
 
   const candidates = buildOrderedPcCandidates([
+    { model: FALLBACK_LITE_PREVIEW_MODEL, thinkingLevel: 'low' as const, timeoutMs: 11000 },
     { model: FALLBACK_FLASH_MODEL, thinkingLevel: 'low' as const, timeoutMs: 13000 },
-    { model: FALLBACK_LITE_PREVIEW_MODEL, thinkingLevel: 'minimal' as const, timeoutMs: 11000 },
     { model: FALLBACK_LITE_MODEL, thinkingLevel: 'minimal' as const, timeoutMs: 11000 },
   ]);
 

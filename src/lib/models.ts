@@ -141,18 +141,18 @@ export function resolvePcPresetSettings(preset: ThinkingPreset): {
       return {
         primaryModel: 'gemini-3-flash-preview',
         primaryThinking: 'medium',
-        fallbackModel: 'gemini-4-hydrogen',
-        fallbackThinking: 'medium',
+        fallbackModel: 'gemini-3.1-flash-lite-preview',
+        fallbackThinking: 'low',
         timeoutMs: 14000,
         label: 'Plan · Stratejik',
       };
     case 'default':
     default:
       return {
-        primaryModel: 'gemini-3-flash-preview',
+        primaryModel: 'gemini-3.1-flash-lite-preview',
         primaryThinking: 'low',
-        fallbackModel: 'gemini-3.1-flash-lite-preview',
-        fallbackThinking: 'minimal',
+        fallbackModel: 'gemini-3-flash-preview',
+        fallbackThinking: 'low',
         timeoutMs: 11000,
         label: 'Default · Dengeli',
       };

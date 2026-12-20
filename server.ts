@@ -17,6 +17,8 @@ import {
   generateCommunityAiAnswer,
   generateConversationTitle,
   inspectPassiveGameFrame,
+  isDailyQuotaExhaustedError,
+  isQuotaExhaustedError,
   planNextDesktopActions,
   planPcDeepScanStep,
   runHelyumeLiveTurn,
@@ -172,7 +174,12 @@ async function startServer() {
         latencyMs: result.latencyMs,
       });
     } catch (error) {
-      res.status(500).json({ error: formatFriendlyApiError(error) });
+      const isQuota = isQuotaExhaustedError(error);
+      res.status(isQuota ? 429 : 500).json({
+        error: formatFriendlyApiError(error),
+        retryable: isQuota,
+        isDailyQuota: isDailyQuotaExhaustedError(error),
+      });
     }
   });
 
@@ -236,7 +243,12 @@ async function startServer() {
 
       res.json(result);
     } catch (error) {
-      res.status(500).json({ error: formatFriendlyApiError(error) });
+      const isQuota = isQuotaExhaustedError(error);
+      res.status(isQuota ? 429 : 500).json({
+        error: formatFriendlyApiError(error),
+        retryable: isQuota,
+        isDailyQuota: isDailyQuotaExhaustedError(error),
+      });
     }
   });
 
@@ -270,7 +282,12 @@ async function startServer() {
       });
       res.json(result);
     } catch (error) {
-      res.status(500).json({ error: formatFriendlyApiError(error) });
+      const isQuota = isQuotaExhaustedError(error);
+      res.status(isQuota ? 429 : 500).json({
+        error: formatFriendlyApiError(error),
+        retryable: isQuota,
+        isDailyQuota: isDailyQuotaExhaustedError(error),
+      });
     }
   });
 

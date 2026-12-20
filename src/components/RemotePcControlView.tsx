@@ -1398,6 +1398,8 @@ export function RemotePcControlView({
             engine?: string;
             latencyMs?: number;
             error?: string;
+            retryable?: boolean;
+            isDailyQuota?: boolean;
           };
 
           const gameAssetsSummary = formatGameAssetsForPrompt(
@@ -1407,9 +1409,11 @@ export function RemotePcControlView({
 
           let data: StepResponsePayload | null = null;
           let lastStepErr = 'Sunucu yanıtı alınamadı.';
+          const maxAttempts = 4;
 
-          for (let attempt = 0; attempt < 3; attempt += 1) {
+          for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
             if (runTokenRef.current !== token) return;
+            let waitMs = 1300;
             try {
               const resp = await fetch('/api/pc-control/step', {
                 method: 'POST',
@@ -1453,14 +1457,30 @@ export function RemotePcControlView({
                 (resp.status >= 500
                   ? 'Sunucu yanıtı gecikti, yeniden deneniyor.'
                   : `Sunucu hatası (${resp.status})`);
+
+              const isQuotaHit =
+                resp.status === 429 ||
+                Boolean(parsedBody?.retryable) ||
+                lastStepErr.includes('429') ||
+                lastStepErr.toLowerCase().includes('kota');
+
+              if (isQuotaHit) {
+                waitMs = attempt === 0 ? 4000 : attempt === 1 ? 7000 : 11000;
+                sendAgentStatus(
+                  `Kota yenileniyor, ${Math.round(waitMs / 1000)} sn bekleniyor...`,
+                  'working'
+                );
+              }
             } catch (fetchErr) {
               lastStepErr =
                 fetchErr instanceof Error ? fetchErr.message : 'Ağ bağlantısı kesildi.';
             }
 
-            if (attempt < 2) {
-              sendAgentStatus('Bağlantı yenileniyor...', 'working');
-              await sleep(1100);
+            if (attempt < maxAttempts - 1) {
+              if (waitMs <= 1500) {
+                sendAgentStatus('Bağlantı yenileniyor...', 'working');
+              }
+              await sleep(waitMs);
             }
           }
 

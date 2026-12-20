@@ -1,4 +1,8 @@
-import { inspectPassiveGameFrame } from '../../server/gemini.ts';
+import {
+  inspectPassiveGameFrame,
+  isDailyQuotaExhaustedError,
+  isQuotaExhaustedError,
+} from '../../server/gemini.ts';
 import { resolveThinkingPreset } from '../../src/lib/models.ts';
 import { formatFriendlyApiError } from '../../src/lib/research.ts';
 
@@ -48,6 +52,14 @@ export async function POST(request: Request): Promise<Response> {
 
     return jsonResponse(result);
   } catch (err) {
-    return jsonResponse({ error: formatFriendlyApiError(err) }, 500);
+    const isQuota = isQuotaExhaustedError(err);
+    return jsonResponse(
+      {
+        error: formatFriendlyApiError(err),
+        retryable: isQuota,
+        isDailyQuota: isDailyQuotaExhaustedError(err),
+      },
+      isQuota ? 429 : 500
+    );
   }
 }
