@@ -601,6 +601,7 @@ def execute_action_sync(action: dict) -> dict:
 
 
 async def handler(ws, _path=None):
+    global RESUME_DELAY_SEC
     authed = False
     loop = asyncio.get_running_loop()
 
@@ -652,7 +653,6 @@ async def handler(ws, _path=None):
             if mtype == "ping":
                 await ws.send(json.dumps({"type": "pong"}))
             elif mtype == "set_delay":
-                global RESUME_DELAY_SEC
                 val = float(msg.get("seconds", 2.5))
                 RESUME_DELAY_SEC = max(0.5, min(10.0, val))
                 await ws.send(json.dumps({"type": "delay_updated", "seconds": RESUME_DELAY_SEC}))

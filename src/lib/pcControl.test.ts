@@ -187,6 +187,10 @@ test('generated Python v4.0 agent and 1-click Windows .bat bridge enforce DPI aw
   assert.ok(script.includes('1440, 810'));
   assert.ok(script.includes('ai_acting_until'));
   assert.ok(script.includes('async def handler(ws, _path=None):'));
+  assert.ok(
+    script.indexOf('global RESUME_DELAY_SEC') <
+      script.indexOf('"resumeDelaySec": RESUME_DELAY_SEC')
+  );
 
   const bat = generateWindowsOneClickBat(2.5);
   assert.ok(bat.includes('@echo off'));

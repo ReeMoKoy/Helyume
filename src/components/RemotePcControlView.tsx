@@ -40,6 +40,7 @@ interface RemotePcControlViewProps {
 }
 
 const INSTALL_CMD = 'pip install websockets pyautogui pynput mss pillow';
+const RUN_CMD = 'cd /d "%USERPROFILE%\\Downloads" && py helyume_pc_agent.py';
 
 const QUICK_COMMANDS = [
   'Chrome’u aç ve youtube.com adresine git',
@@ -86,6 +87,7 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
   const [agentVersion, setAgentVersion] = useState<string | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedRun, setCopiedRun] = useState(false);
   const [copiedPy, setCopiedPy] = useState(false);
   const [mobilePane, setMobilePane] = useState<'screen' | 'console'>('screen');
 
@@ -676,6 +678,16 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
     }
   };
 
+  const handleCopyRunCmd = async () => {
+    try {
+      await navigator.clipboard.writeText(RUN_CMD);
+      setCopiedRun(true);
+      window.setTimeout(() => setCopiedRun(false), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
   const handleCopyPythonCode = async () => {
     try {
       await navigator.clipboard.writeText(generateDesktopAgentPythonScript(resumeDelaySec));
@@ -864,20 +876,29 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                   </div>
 
                   <div className="mt-3 space-y-3">
-                    <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#131314] px-3 py-2 font-mono text-xs text-[#C4C7C5]">
-                      <span className="truncate">{INSTALL_CMD}</span>
-                      <button
-                        type="button"
-                        onClick={handleCopyInstallCmd}
-                        className="inline-flex shrink-0 items-center gap-1 rounded bg-white/[0.08] px-2 py-1 text-[11px] text-white hover:bg-white/[0.14]"
-                      >
-                        {copiedCmd ? (
-                          <Check className="h-3 w-3 text-emerald-400" />
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                        <span>{copiedCmd ? 'Kopyalandı' : 'Pip Kopyala'}</span>
-                      </button>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#131314] px-3 py-2 font-mono text-xs text-[#C4C7C5]">
+                        <span className="truncate">{INSTALL_CMD}</span>
+                        <button
+                          type="button"
+                          onClick={handleCopyInstallCmd}
+                          className="inline-flex shrink-0 items-center gap-1 rounded bg-white/[0.08] px-2 py-1 text-[11px] text-white hover:bg-white/[0.14]"
+                        >
+                          {copiedCmd ? (
+                            <Check className="h-3 w-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>{copiedCmd ? 'Kopyalandı' : 'Pip Kopyala'}</span>
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-[#8E918F]">
+                        Hata verirse{' '}
+                        <span className="font-mono text-[#C4C7C5]">
+                          py -m pip install websockets pyautogui pynput mss pillow
+                        </span>{' '}
+                        komutunu kullan.
+                      </p>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -903,12 +924,31 @@ export function RemotePcControlView({ onBackToChat }: RemotePcControlViewProps) 
                       </button>
                     </div>
 
-                    <p className="text-xs leading-relaxed text-[#8E918F]">
-                      CMD veya terminalde{' '}
-                      <span className="font-mono text-[#C4C7C5]">python helyume_pc_agent.py</span>{' '}
-                      (veya <span className="font-mono text-[#C4C7C5]">py helyume_pc_agent.py</span>)
-                      komutunu çalıştır ve ekranda çıkan 12 haneli kodu aşağıya gir.
-                    </p>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#131314] px-3 py-2 font-mono text-xs text-[#C4C7C5]">
+                        <span className="truncate">{RUN_CMD}</span>
+                        <button
+                          type="button"
+                          onClick={handleCopyRunCmd}
+                          className="inline-flex shrink-0 items-center gap-1 rounded bg-white/[0.08] px-2 py-1 text-[11px] text-white hover:bg-white/[0.14]"
+                        >
+                          {copiedRun ? (
+                            <Check className="h-3 w-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>{copiedRun ? 'Kopyalandı' : 'Komutu Kopyala'}</span>
+                        </button>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-[#8E918F]">
+                        <strong className="font-medium text-[#C4C7C5]">Win + R</strong> →{' '}
+                        <span className="font-mono text-[#C4C7C5]">cmd</span> yazıp yukarıdaki
+                        komutu yapıştır (veya <strong className="font-medium text-[#C4C7C5]">İndirilenler</strong>{' '}
+                        klasörünü açıp adres çubuğuna <span className="font-mono text-[#C4C7C5]">cmd</span>{' '}
+                        yazdıktan sonra <span className="font-mono text-[#C4C7C5]">python helyume_pc_agent.py</span>{' '}
+                        çalıştır).
+                      </p>
+                    </div>
                   </div>
                 </div>
 
