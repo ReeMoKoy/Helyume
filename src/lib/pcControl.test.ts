@@ -115,6 +115,13 @@ test('sanitizeDesktopAction validates Turkish Q UTF-16 chars, single keys, drag 
     { type: 'hotkey', keys: ['ctrl', 'l'], reason: 'Adres' }
   );
 
+  assert.deepEqual(
+    sanitizeDesktopAction({ type: 'focus_window', text: '  Google Chrome  ', reason: 'Pencere aç' }),
+    { type: 'focus_window', text: 'Google Chrome', reason: 'Pencere aç' }
+  );
+
+  assert.equal(sanitizeDesktopAction({ type: 'focus_window', text: '   ' }).type, 'wait');
+
   assert.equal(sanitizeDesktopAction({ type: 'unknown_op' }).type, 'wait');
 });
 
@@ -186,9 +193,9 @@ test('owner arbitrator yields immediately on input and releases after delay', ()
   assert.equal(released.resumeAtMs, null);
 });
 
-test('generated Python v5.2 agent enforces rotating pixel globe HUD, green click-through scan FX, EnumWindows, queued voice, and Win32 Turkish Q', () => {
+test('generated Python v5.3 agent enforces rotating pixel globe HUD, green click-through scan FX, EnumWindows + own-PID filter, focus_window, queued voice, and Win32 Turkish Q', () => {
   const script = generateDesktopAgentPythonScript(0);
-  assert.ok(script.includes('AGENT_VERSION = "5.2"'));
+  assert.ok(script.includes('AGENT_VERSION = "5.3"'));
   assert.ok(script.includes('HOST = "127.0.0.1"'));
   assert.ok(script.includes('PAIRING_TOKEN = secrets.token_hex(6)'));
   assert.ok(script.includes('SetProcessDpiAwareness(2)'));
@@ -199,6 +206,8 @@ test('generated Python v5.2 agent enforces rotating pixel globe HUD, green click
   assert.ok(script.includes('annotate_ai_frame'));
   assert.ok(script.includes('screenDiffPct'));
   assert.ok(script.includes('get_open_windows_win32'));
+  assert.ok(script.includes('focus_window_win32'));
+  assert.ok(script.includes('GetWindowThreadProcessId'));
   assert.ok(script.includes('EnumWindows'));
   assert.ok(script.includes('aiImageBase64'));
   assert.ok(script.includes('replace_existing'));
@@ -210,6 +219,7 @@ test('generated Python v5.2 agent enforces rotating pixel globe HUD, green click
   assert.ok(script.includes('globe_lat_lon'));
   assert.ok(script.includes('set_scan_fx'));
   assert.ok(script.includes('redraw_scan_overlay'));
+  assert.ok(script.includes('stipple=stip'));
   assert.ok(script.includes('0x80000 | 0x20'));
   assert.ok(script.includes('SPEECH_QUEUE'));
   assert.ok(script.includes('speak_turkish_async'));

@@ -727,18 +727,27 @@ export function RemotePcControlView({
 
     const token = ++runTokenRef.current;
     const inspectedLabels: string[] = [];
+    const visitedWindows: string[] = [];
     let workingProfile: PcScanProfile | null = scanProfileRef.current;
+
+    const markWindowVisited = (label: string) => {
+      const clean = label.trim();
+      if (!clean) return;
+      if (!visitedWindows.some((w) => w.toLowerCase() === clean.toLowerCase())) {
+        visitedWindows.push(clean);
+      }
+    };
 
     appendLog({
       kind: 'scan',
       title: 'Derin PC & Oyun Taraması başlatıldı',
-      detail: 'Ekran yeşil tarama moduna geçti — açık uygulamalar ve oyun yapıları kaydediliyor.',
+      detail: 'Ekran yeşil tarama moduna geçti — açık ve yeni açılan uygulamalar tek tek odaklanıp etiketleniyor.',
     });
     sendScanFx(true, [], 'HELYUME DERİN TARAMA · BAŞLATILDI');
     speakNarrationThrottled('Bilgisayar ve açık uygulamalar taranıyor Efendim', 'scanning', true);
 
     try {
-      for (let turn = 1; turn <= 10; turn += 1) {
+      for (let turn = 1; turn <= 16; turn += 1) {
         const canContinue = await waitIfPausedOrOwner(token);
         if (!canContinue || runTokenRef.current !== token) return;
 
@@ -746,23 +755,10 @@ export function RemotePcControlView({
         const shot = await captureMainPcScreen();
         if (runTokenRef.current !== token) return;
 
-        const resp = await fetch('/api/pc-control/scan', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            screenshotBase64: shot.imageBase64,
-            aiScreenshotBase64: shot.aiImageBase64 || shot.imageBase64,
-            screenWidth: shot.width,
-            screenHeight: shot.height,
-            openWindows: shot.openWindows ?? [],
-            scanProfile: workingProfile,
-            inspectedLabels,
-            turn,
-            thinkingPreset: presetRef.current,
-          }),
-        });
+        if (turn === 1 && shot.openWindows && shot.openWindows.length > 0) {
+          markWindowVisited(shot.openWindows[0]);
+        }
 
-        const rawBody = await resp.text();
         type ScanResponsePayload = {
           observation?: string;
           speechText?: string;
@@ -775,18 +771,73 @@ export function RemotePcControlView({
           latencyMs?: number;
           error?: string;
         };
-        let data: ScanResponsePayload | null = null;
-        try {
-          data = JSON.parse(rawBody) as ScanResponsePayload;
-        } catch {
-          data = null;
-        }
 
-        if (!resp.ok || !data) {
-          throw new Error(data?.error || `Tarama hatası (${resp.status})`);
+        let data: ScanResponsePayload | null = null;
+        let lastScanErr = 'Tarama sunucu yanıtı alınamadı.';
+
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (runTokenRef.current !== token) return;
+          try {
+            const resp = await fetch('/api/pc-control/scan', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                screenshotBase64: shot.imageBase64,
+                aiScreenshotBase64: shot.aiImageBase64 || shot.imageBase64,
+                screenWidth: shot.width,
+                screenHeight: shot.height,
+                openWindows: shot.openWindows ?? [],
+                visitedWindows,
+                scanProfile: workingProfile,
+                inspectedLabels,
+                turn,
+                thinkingPreset: presetRef.current,
+              }),
+            });
+
+            const rawBody = await resp.text();
+            let parsedBody: ScanResponsePayload | null = null;
+            try {
+              parsedBody = JSON.parse(rawBody) as ScanResponsePayload;
+            } catch {
+              parsedBody = null;
+            }
+
+            if (resp.ok && parsedBody) {
+              data = parsedBody;
+              break;
+            }
+
+            lastScanErr =
+              parsedBody?.error ||
+              (resp.status >= 500
+                ? 'Sunucu yanıtı gecikti, otomatik yeniden deneniyor.'
+                : `Tarama hatası (${resp.status})`);
+            const shouldRetry =
+              resp.status >= 500 ||
+              resp.status === 429 ||
+              lastScanErr.includes('429') ||
+              lastScanErr.includes('503') ||
+              lastScanErr.includes('yoğunluk') ||
+              lastScanErr.includes('aşıldı');
+            if (!shouldRetry) {
+              throw new Error(lastScanErr);
+            }
+          } catch (fetchErr) {
+            lastScanErr =
+              fetchErr instanceof Error ? fetchErr.message : 'Tarama ağ bağlantısı kesildi.';
+          }
+
+          if (attempt < 2) {
+            sendAgentStatus('Tarama bağlantısı yenileniyor...', 'scanning');
+            await sleep(1200 * (attempt + 1));
+          }
         }
 
         if (runTokenRef.current !== token) return;
+        if (!data) {
+          throw new Error(lastScanErr);
+        }
 
         const detections = sanitizePcScanDetections(data.detections);
         if (data.inspectedStationLabel && !inspectedLabels.includes(data.inspectedStationLabel)) {
@@ -807,17 +858,18 @@ export function RemotePcControlView({
         });
         setScanProfile(workingProfile);
 
-        const overlayBoxes = [
-          ...workingProfile.apps,
-          ...workingProfile.gameStations,
-        ].slice(0, 20);
+        // Keep live overlay synced to the currently visible screen (including newly opened windows or own UI)
+        const liveOverlayBoxes =
+          detections.length > 0
+            ? detections.slice(0, 20)
+            : [...workingProfile.apps, ...workingProfile.gameStations].slice(0, 20);
 
         sendScanFx(
           true,
-          overlayBoxes,
+          liveOverlayBoxes,
           data.gameName
-            ? `TARANIYOR · ${data.gameName.toUpperCase()} (${overlayBoxes.length} ÖĞE)`
-            : `TARANIYOR · ${overlayBoxes.length} UYGULAMA BULUNDU`
+            ? `TARANIYOR · ${data.gameName.toUpperCase()} (${liveOverlayBoxes.length} ÖĞE)`
+            : `TARANIYOR · ${liveOverlayBoxes.length} EKRAN ÖĞESİ`
         );
 
         appendLog({
@@ -837,7 +889,11 @@ export function RemotePcControlView({
         });
 
         if (data.speechText) {
-          speakNarrationThrottled(data.speechText, 'scanning', turn === 1 || Boolean(data.inspectedStationLabel));
+          speakNarrationThrottled(
+            data.speechText,
+            'scanning',
+            turn === 1 || Boolean(data.inspectedStationLabel)
+          );
         }
 
         if (data.done || !data.nextAction) {
@@ -857,11 +913,23 @@ export function RemotePcControlView({
         }
 
         const nextAct = sanitizeDesktopAction(data.nextAction);
+        if (nextAct.type === 'focus_window' && nextAct.text) {
+          markWindowVisited(nextAct.text);
+          const lowerTarget = nextAct.text.toLowerCase();
+          for (const winTitle of shot.openWindows ?? []) {
+            if (
+              winTitle.toLowerCase().includes(lowerTarget) ||
+              lowerTarget.includes(winTitle.toLowerCase())
+            ) {
+              markWindowVisited(winTitle);
+            }
+          }
+        }
         if (typeof nextAct.x === 'number' && typeof nextAct.y === 'number') {
           setLastPointer({ x: nextAct.x, y: nextAct.y, label: nextAct.reason });
         }
         await executeMainPcAction(nextAct);
-        await sleep(550);
+        await sleep(nextAct.type === 'focus_window' ? 750 : 550);
       }
 
       if (runTokenRef.current === token) {
@@ -873,6 +941,9 @@ export function RemotePcControlView({
       }
     } catch (err) {
       if (runTokenRef.current !== token) return;
+      if (workingProfile) {
+        setScanProfile(workingProfile);
+      }
       setIsScanning(false);
       sendScanFx(false, [], '');
       setLastPointer(null);
@@ -1615,7 +1686,7 @@ export function RemotePcControlView({
 
                     {/* Green pulsing scan grid & pixelated detection labels in Web monitor */}
                     {isScanning && (
-                      <div className="pointer-events-none absolute inset-0 border-2 border-emerald-400/80 bg-emerald-500/[0.06] animate-pulse">
+                      <div className="pointer-events-none absolute inset-0 border-2 border-emerald-400/85 bg-emerald-500/[0.08] animate-pulse">
                         {scanBoxes.map((box) => {
                           const left = `${box.x1 / 10}%`;
                           const top = `${box.y1 / 10}%`;
@@ -1627,9 +1698,23 @@ export function RemotePcControlView({
                             <div
                               key={box.id}
                               style={{ left, top, width, height }}
-                              className="absolute border-2 border-emerald-400 bg-emerald-500/15"
+                              className="absolute border-2 border-emerald-400 bg-emerald-500/20"
                             >
-                              <div className="absolute -top-5 left-0 whitespace-nowrap rounded bg-[#052E22]/95 border border-emerald-400/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-100 shadow">
+                              <div className="grid h-full w-full grid-cols-4 grid-rows-3 opacity-60">
+                                <span className="border border-emerald-400/40 bg-emerald-500/25" />
+                                <span className="border border-emerald-400/30" />
+                                <span className="border border-emerald-400/40 bg-emerald-500/25" />
+                                <span className="border border-emerald-400/30" />
+                                <span className="border border-emerald-400/30" />
+                                <span className="border border-emerald-400/40 bg-emerald-500/25" />
+                                <span className="border border-emerald-400/30" />
+                                <span className="border border-emerald-400/40 bg-emerald-500/25" />
+                                <span className="border border-emerald-400/40 bg-emerald-500/25" />
+                                <span className="border border-emerald-400/30" />
+                                <span className="border border-emerald-400/40 bg-emerald-500/25" />
+                                <span className="border border-emerald-400/30" />
+                              </div>
+                              <div className="absolute -top-5 left-0 whitespace-nowrap rounded border border-emerald-400/80 bg-[#052E22]/95 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-100 shadow">
                                 {box.label}
                                 {itemsText}
                               </div>

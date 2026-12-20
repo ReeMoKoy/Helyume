@@ -183,9 +183,12 @@ export function isTransientGeminiError(err: unknown): boolean {
     msg.includes('Service Unavailable') ||
     msg.includes('429') ||
     msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Rate limit') ||
     msg.includes('500') ||
     msg.includes('INTERNAL') ||
-    msg.includes('DEADLINE_EXCEEDED')
+    msg.includes('DEADLINE_EXCEEDED') ||
+    msg.includes('AbortError') ||
+    msg.includes('fetch failed')
   );
 }
 
@@ -201,12 +204,20 @@ export function formatFriendlyApiError(err: unknown): string {
     return 'Servis erişim anahtarı geçersiz veya yetkisiz. Lütfen ortam değişkenlerini kontrol edin.';
   }
 
-  if (normalized.includes('429') || normalized.includes('RESOURCE_EXHAUSTED')) {
-    return 'Yoğun istek nedeniyle geçici bir bekleme oluştu. Birkaç saniye bekleyip Tekrar Dene butonuna basabilirsiniz.';
+  if (
+    normalized.includes('429') ||
+    normalized.includes('RESOURCE_EXHAUSTED') ||
+    normalized.includes('Rate limit')
+  ) {
+    return 'Model günlük/dakikalık istek sınırına ulaştı (429). Yedek modele geçiliyor; birazdan tekrar deneyebilirsiniz.';
+  }
+
+  if (normalized.includes('DEADLINE_EXCEEDED') || normalized.includes('AbortError')) {
+    return 'Model yanıt süresi aşıldı. Otomatik yedek model denemesi başarısız oldu; lütfen birkaç saniye sonra tekrar deneyin.';
   }
 
   if (isTransientGeminiError(normalized)) {
-    return 'Sunucuda şu anda yoğunluk yaşanıyor (503). Lütfen birkaç saniye sonra Tekrar Dene butonuna tıklayın.';
+    return 'Sunucuda geçici yoğunluk yaşanıyor (503). Lütfen birkaç saniye sonra tekrar deneyin.';
   }
 
   if (!normalized || normalized.startsWith('{')) {

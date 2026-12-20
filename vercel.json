@@ -23,7 +23,10 @@
       "maxDuration": 30
     },
     "api/pc-control/step.ts": {
-      "maxDuration": 30
+      "maxDuration": 60
+    },
+    "api/pc-control/scan.ts": {
+      "maxDuration": 60
     }
   },
   "rewrites": [

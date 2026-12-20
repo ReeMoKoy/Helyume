@@ -12,6 +12,7 @@ export type DesktopActionType =
   | 'hold_key'
   | 'hotkey'
   | 'scroll'
+  | 'focus_window'
   | 'wait'
   | 'done';
 
@@ -72,7 +73,7 @@ export interface PcScanProfile {
 }
 
 export const PC_SCAN_STORAGE_KEY = 'rj_helyume_pc_scan_v1';
-export const DESKTOP_AGENT_VERSION = '5.2';
+export const DESKTOP_AGENT_VERSION = '5.3';
 export const DEFAULT_AGENT_WS_URL = 'ws://127.0.0.1:8765';
 export const DEFAULT_OWNER_RESUME_DELAY_SEC = 0;
 export const DELAY_OPTIONS = [0, 2, 4] as const;
@@ -90,6 +91,7 @@ const ALLOWED_ACTION_TYPES = new Set<DesktopActionType>([
   'hold_key',
   'hotkey',
   'scroll',
+  'focus_window',
   'wait',
   'done',
 ]);
@@ -264,6 +266,14 @@ export function sanitizeDesktopAction(raw: unknown): DesktopAction {
       };
     }
     return { type, dy, reason };
+  }
+
+  if (type === 'focus_window') {
+    const title = typeof rec.text === 'string' ? rec.text.trim().slice(0, 140) : '';
+    if (!title) {
+      return { type: 'wait', ms: 400, reason };
+    }
+    return { type, text: title, reason };
   }
 
   if (type === 'done') {
@@ -589,6 +599,7 @@ import ctypes
 import io
 import json
 import math
+import os
 import platform
 import queue
 import re
@@ -868,30 +879,33 @@ class HelyumeOverlay:
                     else:
                         tag_text = label
 
-                    # Pixel-mosaic grid inside detected window/object (sparse squares so underlying app stays visible)
+                    # Translucent green pixel-mosaic grid inside detected window/app/object
                     bw = max(24, bx2 - bx1)
                     bh = max(24, by2 - by1)
-                    cols = max(3, min(10, bw // 18))
-                    rows = max(3, min(8, bh // 18))
-                    tile_w = max(6, bw // cols)
-                    tile_h = max(6, bh // rows)
+                    cols = max(3, min(10, bw // 22))
+                    rows = max(3, min(8, bh // 22))
+                    tile_w = max(8, bw // cols)
+                    tile_h = max(8, bh // rows)
                     for rr in range(rows):
                         for cc in range(cols):
                             is_edge = rr == 0 or cc == 0 or rr == rows - 1 or cc == cols - 1
-                            if is_edge or ((rr + cc + tick) % 3 == 0):
+                            phase_on = ((rr + cc + tick) % 2) == 0
+                            if is_edge or ((rr * 3 + cc + tick) % 3 == 0):
                                 px = bx1 + cc * tile_w
                                 py = by1 + rr * tile_h
-                                fill_c = "#10B981" if (rr + cc) % 2 == 0 else "#065F46"
+                                fill_c = "#10B981" if phase_on else "#059669"
+                                out_c = "#34D399" if is_edge else "#047857"
+                                stip = "gray25" if not is_edge else "gray50"
                                 scan_canvas.create_rectangle(
                                     px, py, min(bx2, px + tile_w - 2), min(by2, py + tile_h - 2),
-                                    fill="", outline=fill_c, width=1
+                                    fill=fill_c, stipple=stip, outline=out_c, width=1
                                 )
 
                     scan_canvas.create_rectangle(bx1, by1, bx2, by2, outline="#34D399", width=2)
-                    tag_w = max(92, min(320, len(tag_text) * 7 + 18))
-                    tag_y2 = max(24, by1)
-                    tag_y1 = max(2, tag_y2 - 22)
-                    scan_canvas.create_rectangle(bx1, tag_y1, min(sw - 4, bx1 + tag_w), tag_y2, fill="#052E22", outline="#34D399", width=1)
+                    tag_w = max(100, min(360, len(tag_text) * 7 + 20))
+                    tag_y2 = max(26, by1)
+                    tag_y1 = max(2, tag_y2 - 24)
+                    scan_canvas.create_rectangle(bx1, tag_y1, min(sw - 4, bx1 + tag_w), tag_y2, fill="#052E22", outline="#34D399", width=2)
                     scan_canvas.create_text(bx1 + 8, (tag_y1 + tag_y2) // 2, text=tag_text, anchor="w", fill="#ECFDF5", font=("Segoe UI", 9, "bold"))
 
             def poll():
@@ -915,6 +929,7 @@ class HelyumeOverlay:
                                 scan_win.deiconify()
                                 scan_win.lift()
                                 root.lift()
+                                redraw_scan_overlay()
                             else:
                                 scan_canvas.delete("all")
                                 scan_win.withdraw()
@@ -1188,6 +1203,15 @@ def get_open_windows_win32() -> list:
         return []
     titles = []
     seen = set()
+    own_pid = os.getpid()
+    skip_titles = {
+        "Program Manager",
+        "Settings",
+        "Windows Input Experience",
+        "Default IME",
+        "MSCTFIME UI",
+        "tk",
+    }
     try:
         user32 = ctypes.windll.user32
         enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -1196,17 +1220,17 @@ def get_open_windows_win32() -> list:
             try:
                 if not user32.IsWindowVisible(hwnd):
                     return True
+                pid = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == own_pid:
+                    return True
                 length = user32.GetWindowTextLengthW(hwnd)
                 if length <= 0 or length > 160:
                     return True
                 buf = ctypes.create_unicode_buffer(length + 1)
                 user32.GetWindowTextW(hwnd, buf, length + 1)
                 title = buf.value.strip()
-                if (
-                    title
-                    and title not in ("Program Manager", "Settings", "Windows Input Experience")
-                    and title not in seen
-                ):
+                if title and title not in skip_titles and title not in seen:
                     seen.add(title)
                     titles.append(title[:80])
             except Exception:
@@ -1216,7 +1240,79 @@ def get_open_windows_win32() -> list:
         user32.EnumWindows(enum_proc_type(_cb), 0)
     except Exception:
         pass
-    return titles[:20]
+    return titles[:24]
+
+
+def focus_window_win32(target_title: str) -> bool:
+    if not IS_WINDOWS or not target_title:
+        return False
+    query = target_title.strip().lower()
+    if not query:
+        return False
+    own_pid = os.getpid()
+    exact_hwnd = None
+    partial_hwnd = None
+    try:
+        user32 = ctypes.windll.user32
+        enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _lparam):
+            nonlocal exact_hwnd, partial_hwnd
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                pid = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == own_pid:
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0 or length > 180:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip()
+                low = title.lower()
+                if low == query and exact_hwnd is None:
+                    exact_hwnd = hwnd
+                elif (query in low or low in query) and partial_hwnd is None:
+                    partial_hwnd = hwnd
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc_type(_cb), 0)
+        hwnd = exact_hwnd or partial_hwnd
+        if not hwnd:
+            return False
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)
+        else:
+            user32.ShowWindow(hwnd, 5)
+        try:
+            pyautogui.press("alt")
+        except Exception:
+            pass
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.25)
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        rc = RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            sw, sh = pyautogui.size()
+            cx = clamp((rc.left + rc.right) // 2, 40, max(40, sw - 40))
+            cy = clamp((rc.top + rc.bottom) // 2, 40, max(40, sh - 40))
+            pyautogui.moveTo(cx, cy, duration=0.25, tween=pyautogui.easeOutQuad)
+        return True
+    except Exception:
+        return False
 
 
 def capture_screen_sync():
@@ -1351,6 +1447,13 @@ def execute_action_sync(action: dict) -> dict:
                 sx, sy = to_screen_xy(action.get("x", 500), action.get("y", 500), w, h)
                 pyautogui.moveTo(sx, sy, duration=0.22, tween=pyautogui.easeOutQuad)
             pyautogui.scroll(dy)
+        elif atype == "focus_window":
+            target_win = str(action.get("text", "")).strip()
+            if IS_WINDOWS and target_win:
+                focus_window_win32(target_win)
+            else:
+                pyautogui.hotkey("alt", "tab")
+                time.sleep(0.25)
         elif atype == "wait":
             ms = max(150, min(4000, int(action.get("ms", 550))))
             time.sleep(ms / 1000.0)

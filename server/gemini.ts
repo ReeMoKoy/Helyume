@@ -39,8 +39,53 @@ const FIRST_TOKEN_TIMEOUT_MS = 1800;
 const FALLBACK_TIMEOUT_MS = 6000;
 
 let cachedClient: { apiKey: string; ai: GoogleGenAI } | null = null;
+let cachedPcClient: { apiKey: string; ai: GoogleGenAI } | null = null;
 let cachedAudioClient: { apiKey: string; ai: GoogleGenAI } | null = null;
 const cachedSpeechWav = new Map<string, string>();
+const modelCooldownUntil = new Map<string, number>();
+
+function isModelInCooldown(model: string): boolean {
+  return (modelCooldownUntil.get(model) ?? 0) > Date.now();
+}
+
+function markModelCooldown(model: string, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const isQuota =
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Rate limit');
+  const durationMs = isQuota ? 300_000 : 45_000;
+  modelCooldownUntil.set(model, Date.now() + durationMs);
+}
+
+function stripMarkdownJsonFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenced?.[1]) return fenced[1].trim();
+  return trimmed;
+}
+
+function buildOrderedPcCandidates<
+  T extends { model: string; thinkingLevel: 'minimal' | 'low' | 'medium' | 'high'; timeoutMs: number },
+>(rawCandidates: T[]): T[] {
+  const deduped: T[] = [];
+  const seen = new Set<string>();
+  for (const item of rawCandidates) {
+    if (!seen.has(item.model)) {
+      seen.add(item.model);
+      deduped.push(item);
+    }
+  }
+  const healthy = deduped.filter((c) => !isModelInCooldown(c.model));
+  const cooled = deduped.filter((c) => isModelInCooldown(c.model));
+  // If every candidate recently failed/rate-limited, try fastest lite model first
+  if (healthy.length === 0) {
+    return [...cooled].sort((a, b) =>
+      a.model === FALLBACK_LITE_MODEL ? -1 : b.model === FALLBACK_LITE_MODEL ? 1 : 0
+    );
+  }
+  return [...healthy, ...cooled];
+}
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -62,6 +107,29 @@ function getAiClient(): GoogleGenAI {
     },
   });
   cachedClient = { apiKey, ai };
+  return ai;
+}
+
+function getPcAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY tanımlı değil. Lütfen sunucu ortam değişkenlerini kontrol edin.'
+    );
+  }
+  if (cachedPcClient && cachedPcClient.apiKey === apiKey) {
+    return cachedPcClient.ai;
+  }
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      timeout: 11000,
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+  cachedPcClient = { apiKey, ai };
   return ai;
 }
 
@@ -787,7 +855,7 @@ export async function planNextDesktopActions(params: {
 }> {
   const startedAt = Date.now();
   const cleaned = params.instruction.trim().slice(0, 800);
-  const ai = getAiClient();
+  const ai = getPcAiClient();
   const rawImage = params.aiScreenshotBase64?.trim() || params.screenshotBase64;
   const base64 = rawImage.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
   const inferredPreset: ThinkingPreset = params.thinkingPreset
@@ -878,7 +946,7 @@ export async function planNextDesktopActions(params: {
     '- İşin tüm parçaları ekranda doğrulanmadan ASLA "done" döndürme.',
     '',
     '4) EYLEMLER (0..1000 KOORDİNAT):',
-    '- click(x,y) | double_click(x,y) | right_click(x,y) | move(x,y) | drag(x,y,x2,y2) | type(text,replace?) | key(key) | hold_key(key,ms) | hotkey(keys) | scroll(x?,y?,dy) | wait(ms) | done(reason,evidence).',
+    '- click(x,y) | double_click(x,y) | right_click(x,y) | move(x,y) | drag(x,y,x2,y2) | type(text,replace?) | key(key) | hold_key(key,ms) | hotkey(keys) | scroll(x?,y?,dy) | focus_window(text) | wait(ms) | done(reason,evidence).',
   ].join('\n');
 
   const responseSchema = {
@@ -917,31 +985,30 @@ export async function planNextDesktopActions(params: {
     required: ['understoodGoal', 'observation', 'thought', 'scratchpad', 'actions'],
   };
 
-  const candidates: Array<{
-    model: string;
-    thinkingLevel: 'minimal' | 'low' | 'medium' | 'high';
-    timeoutMs: number;
-  }> = [
+  const candidates = buildOrderedPcCandidates([
     {
       model: presetSettings.primaryModel,
       thinkingLevel: presetSettings.primaryThinking,
-      timeoutMs: presetSettings.timeoutMs,
+      timeoutMs: Math.min(12500, presetSettings.timeoutMs),
     },
     {
       model: presetSettings.fallbackModel,
       thinkingLevel: presetSettings.fallbackThinking,
-      timeoutMs: 11000,
+      timeoutMs: 10000,
     },
     {
       model: FALLBACK_LITE_MODEL,
-      thinkingLevel: 'minimal',
-      timeoutMs: 6500,
+      thinkingLevel: 'minimal' as const,
+      timeoutMs: 8500,
     },
-  ];
+  ]);
 
   let lastError: unknown;
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, 350));
+    }
     try {
       const interaction = await withTimeout(
         ai.interactions.create({
@@ -986,7 +1053,7 @@ export async function planNextDesktopActions(params: {
         `${candidate.model} yanıt süresi aşıldı`
       );
 
-      const rawText = (interaction.output_text ?? '').trim();
+      const rawText = stripMarkdownJsonFences(interaction.output_text ?? '');
       const parsed = JSON.parse(rawText || '{}') as {
         understoodGoal?: unknown;
         observation?: unknown;
@@ -1055,6 +1122,7 @@ export async function planNextDesktopActions(params: {
       };
     } catch (err) {
       lastError = err;
+      markModelCooldown(candidate.model, err);
       if (i === candidates.length - 1) {
         throw err;
       }
@@ -1070,6 +1138,7 @@ export async function planPcDeepScanStep(params: {
   screenWidth: number;
   screenHeight: number;
   openWindows?: string[];
+  visitedWindows?: string[];
   scanProfile?: PcScanProfile | null;
   inspectedLabels?: string[];
   turn: number;
@@ -1086,17 +1155,27 @@ export async function planPcDeepScanStep(params: {
   latencyMs: number;
 }> {
   const startedAt = Date.now();
-  const ai = getAiClient();
+  const ai = getPcAiClient();
   const rawImage = params.aiScreenshotBase64?.trim() || params.screenshotBase64;
   const base64 = rawImage.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
   const preset = resolveThinkingPreset(params.thinkingPreset);
   const presetSettings = resolvePcPresetSettings(preset);
-  const turn = Math.max(1, Math.min(20, Math.round(params.turn || 1)));
+  const turn = Math.max(1, Math.min(18, Math.round(params.turn || 1)));
 
+  const openWindows = Array.isArray(params.openWindows)
+    ? params.openWindows.filter(Boolean).slice(0, 18)
+    : [];
   const openWinText =
-    Array.isArray(params.openWindows) && params.openWindows.length > 0
-      ? `Windows Açık Pencereler: ${params.openWindows.slice(0, 16).join(', ')}`
+    openWindows.length > 0
+      ? `Windows Açık Pencereler: ${openWindows.join(', ')}`
       : 'Açık pencere listesi alınamadı.';
+
+  const visitedWinList = Array.isArray(params.visitedWindows)
+    ? params.visitedWindows.filter(Boolean).slice(0, 20)
+    : [];
+  const unvisitedWindows = openWindows.filter(
+    (w) => !visitedWinList.some((v) => v.toLowerCase() === w.toLowerCase())
+  );
 
   const existingSummary = formatScanProfileForPrompt(params.scanProfile);
   const inspectedList = Array.isArray(params.inspectedLabels)
@@ -1105,25 +1184,26 @@ export async function planPcDeepScanStep(params: {
 
   const systemInstruction = [
     'Sen RJ-Helyume PC & Oyun Derin Tarama Uzmanısın.',
-    'Görevin kullanıcının PC ekranını, açık tüm uygulamaları ve eğer ekranda bir oyun (ör. Hay Day, BlueStacks, vb.) açıksa oyunun içindeki yapıları/binaları/ürünleri tarayıp koordinatlarıyla kaydetmek.',
+    'Görevin kullanıcının PC’sindeki TÜM açık veya yeni açılan uygulamaları tek tek öne getirip incelemek, kendi tarayıcı ekranımız dahil şu an ekranda görünen her pencere/uygulama/buton/oyun birimini pikselli yeşil taramayla etiketlemek ve hafızaya kaydetmektir.',
     '',
-    '1) EKRANDA NE GÖRÜYORSUN?',
-    '- Canlı ekran görüntüsünde 0..1000 cetvel ve açık pencere listesi bulunur.',
-    '- Masaüstü simgelerini, görev çubuğundaki uygulamaları, açık uygulama pencerelerini (`kind: "app"` veya `"ui"`) belirle.',
-    '- Ekranda bir oyun açıksa (`gameName`, örn. "Hay Day"): tüm görünür oyun binalarını, makineleri, tarlaları ve depoları (`kind: "building"`, örn. "Fırın", "Yem Değirmeni", "Mandıra", "Şeker Değirmeni", "Silo", "Ambar") [x1, y1, x2, y2] kutularıyla tespit et!',
+    '1) MEVCUT EKRANI TAM PİKSELLEŞTİR VE ETİKETLE (`detections`):',
+    '- Bu karede (kendi RJ-Helyume web ekranı olsa bile, yeni açılan bir pencere veya masaüstü olsa bile) GÖRÜNÜR olan tüm pencereleri, uygulama arayüzlerini, görev çubuğu simgelerini (`kind: "app"` veya `"ui"`) ve varsa oyun binalarını (`kind: "building"`) `[x1, y1, x2, y2]` kutularıyla MUTLAKA `detections` dizisine koy ve ne olduklarını net Türkçe `label` ile yaz!',
+    '- Örnek: "Google Chrome - RJ-Helyume", "Ana PC Ekranı", "Görev Çubuğu", "Not Defteri", "PowerPoint Sunumu", "BlueStacks - Hay Day", "Fırın".',
     '',
-    '2) OYUN İÇİ İNCELEME (TIKLA -> EŞYALARA BAK -> KAYDET):',
-    '- Ekranda bir oyun binası menüsü/tepsisi AÇIKSA (ör. Fırın tıklandı ve üstünde/altında Ekmek, Mısır Ekmeği, Kurabiye ürünleri görünüyor):',
+    '2) TÜM UYGULAMALARI SIRAYLA KENDİN AÇ / ODAKLA:',
+    '- Eğer `Henüz Açılıp İncelenmemiş Açık Pencereler` listesinde pencere varsa (veya görev çubuğunda açılmamış belirgin bir uygulama simgesi varsa):',
+    '  * Öncelikle şu an odaklanılan pencerede oyun varsa (ör. Hay Day / BlueStacks) görünür oyun binalarını (`Fırın`, `Mandıra`, `Yem Değirmeni` vb.) `click(x, y)` ile açıp içindeki eşyaları (`Ekmek`, `Kurabiye`) oku ve `inspected: true` + `items` ile kaydet.',
+    '  * Mevcut pencereyi tarayıp etiketledikten sonra henüz açılmamış sonraki pencereyi öne getirmek için `nextAction: { type: "focus_window", text: "<pencere adından bir parça>", reason: "<Uygulama> açılıp taranıyor" }` (veya görev çubuğundaki simgeye `click(x, y)`) döndür!',
+    '  * Böylece tüm açık uygulamaları kendi elinle tek tek açıp ne olduklarını üstüne yazmış olursun!',
+    '',
+    '3) OYUN İÇİ İNCELEME (TIKLA -> EŞYALARA BAK -> KAYDET):',
+    '- Ekranda bir oyun binası menüsü/tepsisi AÇIKSA (ör. Fırın tıklandı ve üstünde/altında Ekmek, Kurabiye ürünleri görünüyor):',
     '  * O binayı `detections` içine ekle (`label`: bina adı örn. "Fırın", `kind: "building"`, `items: ["Ekmek", "Kurabiye", ...]`, `inspected: true`).',
     '  * `inspectedStationLabel` alanına o binanın adını yaz.',
     '  * `speechText` içine kısa doğal Türkçe özet yaz: örn. "Fırına baktım, ekmek ve kurabiye kaydedildi."',
-    '  * Sonra henüz incelenmemiş başka görünür bir bina varsa ona tıklayan `nextAction` (`click`) ver veya boş bir alana tıklayarak menüyü kapat.',
-    '- Henüz açık bir menü yoksa ve incelenmemiş bir oyun binası görünüyorsa:',
-    '  * O binanın tam merkezine tıklayan tek bir `nextAction` (`click`, x, y) döndür!',
-    '  * `speechText`: örn. "Fırın binasına bakıyorum." veya "BlueStacks Hay Day taranıyor."',
-    '- Ekranda oyun yoksa, tüm açık pencereler ve görev çubuğu uygulamaları tespit edildiyse (genellikle 1-2 turda biter): `done: true` ve `nextAction: null` döndür!',
-    '- Oyun açıksa maksimum ~7 bina incelendikten sonra veya inceleyecek yeni yapı kalmadıysa `done: true`, `nextAction: null`, `speechText: "Tarama tamamlandı Efendim!"` döndür.',
-    '- Sağ-alt köşedeki dönen dünya şeklindeki Helyume göstergesini veya kendi web tarayıcı sekmemizi oyun binası sanıp üzerine tıklama.',
+    '- Henüz incelenmemiş görünür bir oyun binası varsa `click(x, y)` döndür.',
+    '- Tüm `unvisitedWindows` açılıp tarandıysa ve incelenecek yeni oyun binası kalmadıysa `done: true`, `nextAction: null`, `speechText: "Tarama tamamlandı Efendim!"` döndür.',
+    '- Sağ-alt köşedeki dönen pikselli dünya Helyume göstergesinin üzerine tıklama.',
   ].join('\n');
 
   const responseSchema = {
@@ -1161,6 +1241,11 @@ export async function planPcDeepScanStep(params: {
           type: { type: 'string' },
           x: { type: 'number' },
           y: { type: 'number' },
+          text: { type: 'string' },
+          keys: {
+            type: 'array',
+            items: { type: 'string' },
+          },
           reason: { type: 'string' },
         },
         required: ['type', 'reason'],
@@ -1169,27 +1254,30 @@ export async function planPcDeepScanStep(params: {
     required: ['observation', 'speechText', 'detections', 'done'],
   };
 
-  const candidates = [
+  const candidates = buildOrderedPcCandidates([
     {
       model: presetSettings.primaryModel,
       thinkingLevel: presetSettings.primaryThinking,
-      timeoutMs: presetSettings.timeoutMs,
+      timeoutMs: Math.min(12500, presetSettings.timeoutMs),
     },
     {
       model: presetSettings.fallbackModel,
       thinkingLevel: presetSettings.fallbackThinking,
-      timeoutMs: 11000,
+      timeoutMs: 10000,
     },
     {
       model: FALLBACK_LITE_MODEL,
       thinkingLevel: 'minimal' as const,
-      timeoutMs: 7000,
+      timeoutMs: 8500,
     },
-  ];
+  ]);
 
   let lastError: unknown;
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, 350));
+    }
     try {
       const interaction = await withTimeout(
         ai.interactions.create({
@@ -1215,11 +1303,17 @@ export async function planPcDeepScanStep(params: {
               text: [
                 `Tarama Turu: ${turn} · Ekran: ${params.screenWidth}x${params.screenHeight}`,
                 openWinText,
+                visitedWinList.length > 0
+                  ? `Zaten Odaklanılıp Taranan Pencereler: ${visitedWinList.join(', ')}`
+                  : '',
+                unvisitedWindows.length > 0
+                  ? `Henüz Açılıp İncelenmemiş Açık Pencereler: ${unvisitedWindows.join(', ')}`
+                  : 'Tüm açık pencereler ziyaret edildi.',
                 existingSummary ? `Şu Ana Kadar Kaydedilenler:\n${existingSummary}` : 'İlk tarama turu.',
                 inspectedList.length > 0
-                  ? `Zaten İncelenmiş Birimler (tekrar tıklama): ${inspectedList.join(', ')}`
+                  ? `Zaten İncelenmiş Oyun Birimleri (tekrar tıklama): ${inspectedList.join(', ')}`
                   : '',
-                'Ekranı pikselli tarama kutuları için analiz et, açık uygulamaları ve oyun binalarını/eşyalarını JSON döndür.',
+                'Şu an ekranda görünen her pencere/uygulama/alanı `detections` ile pikselleştirip etiketle; henüz açılmamış uygulama varsa `focus_window` veya `click` ile aç.',
               ]
                 .filter(Boolean)
                 .join('\n\n'),
@@ -1230,7 +1324,7 @@ export async function planPcDeepScanStep(params: {
         `${candidate.model} tarama yanıtı gecikti`
       );
 
-      const rawText = (interaction.output_text ?? '').trim();
+      const rawText = stripMarkdownJsonFences(interaction.output_text ?? '');
       const parsed = JSON.parse(rawText || '{}') as {
         observation?: unknown;
         speechText?: unknown;
@@ -1259,7 +1353,7 @@ export async function planPcDeepScanStep(params: {
           ? parsed.inspectedStationLabel.trim().slice(0, 64)
           : undefined;
 
-      const done = Boolean(parsed.done) || turn >= 10;
+      const done = Boolean(parsed.done) || turn >= 16;
       let nextAction: DesktopAction | null = null;
       if (!done && parsed.nextAction && typeof parsed.nextAction === 'object') {
         const sanitized = sanitizeDesktopAction(parsed.nextAction);
@@ -1281,6 +1375,7 @@ export async function planPcDeepScanStep(params: {
       };
     } catch (err) {
       lastError = err;
+      markModelCooldown(candidate.model, err);
       if (i === candidates.length - 1) {
         throw err;
       }

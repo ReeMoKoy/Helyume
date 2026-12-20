@@ -17,6 +17,7 @@ export async function POST(request: Request): Promise<Response> {
     screenWidth?: unknown;
     screenHeight?: unknown;
     openWindows?: unknown;
+    visitedWindows?: unknown;
     scanProfile?: unknown;
     inspectedLabels?: unknown;
     turn?: unknown;
@@ -48,6 +49,9 @@ export async function POST(request: Request): Promise<Response> {
     const openWindows = Array.isArray(body.openWindows)
       ? body.openWindows.filter((w): w is string => typeof w === 'string').slice(0, 20)
       : [];
+    const visitedWindows = Array.isArray(body.visitedWindows)
+      ? body.visitedWindows.filter((w): w is string => typeof w === 'string').slice(0, 24)
+      : [];
     const inspectedLabels = Array.isArray(body.inspectedLabels)
       ? body.inspectedLabels.filter((s): s is string => typeof s === 'string').slice(0, 20)
       : [];
@@ -63,6 +67,7 @@ export async function POST(request: Request): Promise<Response> {
       screenWidth: Number(body.screenWidth) || 1920,
       screenHeight: Number(body.screenHeight) || 1080,
       openWindows,
+      visitedWindows,
       scanProfile,
       inspectedLabels,
       turn: Number(body.turn) || 1,
