@@ -132,28 +132,28 @@ export function resolvePcPresetSettings(preset: ThinkingPreset): {
       return {
         primaryModel: 'gemini-4-hydrogen',
         primaryThinking: 'high',
-        fallbackModel: 'gemini-helium',
-        fallbackThinking: 'medium',
+        fallbackModel: 'gemini-3-flash-preview',
+        fallbackThinking: 'high',
         timeoutMs: 16500,
         label: 'Max · Derin Akıl',
       };
     case 'plan':
       return {
-        primaryModel: 'gemini-4-hydrogen',
+        primaryModel: 'gemini-3-flash-preview',
         primaryThinking: 'medium',
-        fallbackModel: 'gemini-helium',
-        fallbackThinking: 'low',
-        timeoutMs: 13500,
+        fallbackModel: 'gemini-4-hydrogen',
+        fallbackThinking: 'medium',
+        timeoutMs: 14000,
         label: 'Plan · Stratejik',
       };
     case 'default':
     default:
       return {
-        primaryModel: 'gemini-helium',
+        primaryModel: 'gemini-3-flash-preview',
         primaryThinking: 'low',
-        fallbackModel: 'gemini-4-hydrogen',
-        fallbackThinking: 'low',
-        timeoutMs: 9500,
+        fallbackModel: 'gemini-3.1-flash-lite-preview',
+        fallbackThinking: 'minimal',
+        timeoutMs: 11000,
         label: 'Default · Dengeli',
       };
   }

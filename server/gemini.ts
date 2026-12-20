@@ -33,10 +33,12 @@ import {
   type PcScanProfile,
 } from '../src/lib/pcControl.ts';
 
+const FALLBACK_FLASH_MODEL = 'gemini-3-flash-preview';
+const FALLBACK_LITE_PREVIEW_MODEL = 'gemini-3.1-flash-lite-preview';
 const FALLBACK_LITE_MODEL = 'gemini-3.5-flash-lite';
 
-const FIRST_TOKEN_TIMEOUT_MS = 1800;
-const FALLBACK_TIMEOUT_MS = 6000;
+const FIRST_TOKEN_TIMEOUT_MS = 2600;
+const FALLBACK_TIMEOUT_MS = 7000;
 
 let cachedClient: { apiKey: string; ai: GoogleGenAI } | null = null;
 let cachedPcClient: { apiKey: string; ai: GoogleGenAI } | null = null;
@@ -54,7 +56,8 @@ function markModelCooldown(model: string, err: unknown): void {
     msg.includes('429') ||
     msg.includes('RESOURCE_EXHAUSTED') ||
     msg.includes('Rate limit');
-  const durationMs = isQuota ? 300_000 : 45_000;
+  // Keep cooldown brief so transient bursts recover automatically without locking models out
+  const durationMs = isQuota ? 30_000 : 15_000;
   modelCooldownUntil.set(model, Date.now() + durationMs);
 }
 
@@ -78,11 +81,20 @@ function buildOrderedPcCandidates<
   }
   const healthy = deduped.filter((c) => !isModelInCooldown(c.model));
   const cooled = deduped.filter((c) => isModelInCooldown(c.model));
-  // If every candidate recently failed/rate-limited, try fastest lite model first
+  // If every candidate recently failed/rate-limited, try high-availability flash preview / lite first
   if (healthy.length === 0) {
-    return [...cooled].sort((a, b) =>
-      a.model === FALLBACK_LITE_MODEL ? -1 : b.model === FALLBACK_LITE_MODEL ? 1 : 0
-    );
+    const priorityOrder = [
+      FALLBACK_FLASH_MODEL,
+      FALLBACK_LITE_PREVIEW_MODEL,
+      FALLBACK_LITE_MODEL,
+    ];
+    return [...cooled].sort((a, b) => {
+      const ia = priorityOrder.indexOf(a.model);
+      const ib = priorityOrder.indexOf(b.model);
+      const ra = ia === -1 ? 99 : ia;
+      const rb = ib === -1 ? 99 : ib;
+      return ra - rb;
+    });
   }
   return [...healthy, ...cooled];
 }
@@ -165,31 +177,34 @@ export async function synthesizeDesktopSpeechWav(text: string): Promise<string |
   try {
     const audioAi = getAudioAiClient();
     const interaction = await withTimeout(
-      audioAi.interactions.create({
-        model: 'gemini-3.8-flash-lite-tts',
-        input: [
-          {
-            type: 'text',
-            text: cleaned,
-            annotations: [
+      audioAi.interactions.create(
+        {
+          model: 'gemini-3.8-flash-lite-tts',
+          input: [
+            {
+              type: 'text',
+              text: cleaned,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style: 'Clear, warm, polite Turkish personal assistant',
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
               {
-                type: 'speech_metadata',
-                style: 'Clear, warm, polite Turkish personal assistant',
+                language: 'tr-TR',
+                voice: 'Zephyr',
               },
             ],
           },
-        ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: 'tr-TR',
-              voice: 'Zephyr',
-            },
-          ],
+          store: false,
         },
-        store: false,
-      }),
+        { maxRetries: 0, timeout: 6000 }
+      ),
       6500,
       'TTS zaman aşımı'
     );
@@ -336,7 +351,7 @@ async function streamTextWithRetryAndFallback(params: {
     signal,
   } = params;
 
-  const attempts: Array<{
+  const rawAttempts: Array<{
     model: string;
     level: ThinkingLevel;
     delayMs: number;
@@ -346,7 +361,22 @@ async function streamTextWithRetryAndFallback(params: {
       model: primaryModel,
       level: thinkingLevel,
       delayMs: 0,
-      firstTokenMs: FIRST_TOKEN_TIMEOUT_MS,
+      firstTokenMs:
+        thinkingLevel === ThinkingLevel.HIGH || thinkingLevel === ThinkingLevel.MEDIUM
+          ? 4200
+          : FIRST_TOKEN_TIMEOUT_MS,
+    },
+    {
+      model: FALLBACK_FLASH_MODEL,
+      level: thinkingLevel === ThinkingLevel.MINIMAL ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+      delayMs: 0,
+      firstTokenMs: FALLBACK_TIMEOUT_MS,
+    },
+    {
+      model: FALLBACK_LITE_PREVIEW_MODEL,
+      level: ThinkingLevel.MINIMAL,
+      delayMs: 0,
+      firstTokenMs: FALLBACK_TIMEOUT_MS,
     },
     {
       model: FALLBACK_LITE_MODEL,
@@ -354,13 +384,14 @@ async function streamTextWithRetryAndFallback(params: {
       delayMs: 0,
       firstTokenMs: FALLBACK_TIMEOUT_MS,
     },
-    {
-      model: primaryModel,
-      level: ThinkingLevel.LOW,
-      delayMs: 150,
-      firstTokenMs: FALLBACK_TIMEOUT_MS,
-    },
   ];
+  const seenAttempt = new Set<string>();
+  const attempts = rawAttempts.filter((a) => {
+    const k = `${a.model}:${a.level}`;
+    if (seenAttempt.has(k)) return false;
+    seenAttempt.add(k);
+    return true;
+  });
 
   let lastError: unknown;
 
@@ -579,6 +610,8 @@ export async function runHelyumeLiveTurn(params: {
   let analysisText = '';
   let lastAnalysisErr: unknown;
   const liveAnalysisModels: Array<{ model: string; level: ThinkingLevel }> = [
+    { model: FALLBACK_FLASH_MODEL, level: ThinkingLevel.LOW },
+    { model: FALLBACK_LITE_PREVIEW_MODEL, level: ThinkingLevel.MINIMAL },
     { model: 'gemini-4-hydrogen', level: ThinkingLevel.LOW },
     { model: FALLBACK_LITE_MODEL, level: ThinkingLevel.MINIMAL },
   ];
@@ -745,20 +778,28 @@ export async function generateConversationTitle(params: { prompt: string }): Pro
     'Yalnızca düz başlık metnini döndür; tırnak, noktalama, madde işareti, "Başlık:" öneki veya ek açıklama ekleme.',
   ].join(' ');
 
-  const models = [FALLBACK_LITE_MODEL, 'gemini-helium'];
+  const models = [
+    FALLBACK_LITE_PREVIEW_MODEL,
+    FALLBACK_FLASH_MODEL,
+    FALLBACK_LITE_MODEL,
+    'gemini-helium',
+  ];
   let lastError: unknown;
 
   for (let i = 0; i < models.length; i += 1) {
     try {
-      const interaction = await ai.interactions.create({
-        model: models[i],
-        input: cleanedPrompt,
-        system_instruction: systemInstruction,
-        generation_config: {
-          thinking_level: 'minimal',
+      const interaction = await ai.interactions.create(
+        {
+          model: models[i],
+          input: cleanedPrompt,
+          system_instruction: systemInstruction,
+          generation_config: {
+            thinking_level: 'minimal',
+          },
+          store: false,
         },
-        store: false,
-      });
+        { maxRetries: 0, timeout: 6000 }
+      );
       const candidate = sanitizeConversationTitle(interaction.output_text, '');
       if (candidate) return candidate;
     } catch (err) {
@@ -997,9 +1038,24 @@ export async function planNextDesktopActions(params: {
       timeoutMs: 12000,
     },
     {
+      model: FALLBACK_FLASH_MODEL,
+      thinkingLevel: inferredPreset === 'max' ? ('medium' as const) : ('low' as const),
+      timeoutMs: 12000,
+    },
+    {
+      model: FALLBACK_LITE_PREVIEW_MODEL,
+      thinkingLevel: 'minimal' as const,
+      timeoutMs: 11000,
+    },
+    {
       model: FALLBACK_LITE_MODEL,
       thinkingLevel: 'minimal' as const,
-      timeoutMs: 12000,
+      timeoutMs: 11000,
+    },
+    {
+      model: 'gemini-helium',
+      thinkingLevel: 'low' as const,
+      timeoutMs: 11000,
     },
   ]);
 
@@ -1007,7 +1063,7 @@ export async function planNextDesktopActions(params: {
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
     if (i > 0) {
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 150));
     }
     try {
       const interaction = await withTimeout(
@@ -1163,7 +1219,7 @@ export async function planPcDeepScanStep(params: {
   const base64 = rawImage.replace(/^data:image\/[a-z+]+;base64,/i, '').trim();
   const preset = resolveThinkingPreset(params.thinkingPreset);
   const presetSettings = resolvePcPresetSettings(preset);
-  const turn = Math.max(1, Math.min(18, Math.round(params.turn || 1)));
+  const turn = Math.max(1, Math.round(params.turn || 1));
 
   const openWindows = Array.isArray(params.openWindows)
     ? params.openWindows.filter(Boolean).slice(0, 18)
@@ -1273,9 +1329,24 @@ export async function planPcDeepScanStep(params: {
       timeoutMs: 12000,
     },
     {
+      model: FALLBACK_FLASH_MODEL,
+      thinkingLevel: 'low' as const,
+      timeoutMs: 12000,
+    },
+    {
+      model: FALLBACK_LITE_PREVIEW_MODEL,
+      thinkingLevel: 'minimal' as const,
+      timeoutMs: 11000,
+    },
+    {
       model: FALLBACK_LITE_MODEL,
       thinkingLevel: 'minimal' as const,
-      timeoutMs: 12000,
+      timeoutMs: 11000,
+    },
+    {
+      model: 'gemini-helium',
+      thinkingLevel: 'low' as const,
+      timeoutMs: 11000,
     },
   ]);
 
@@ -1283,7 +1354,7 @@ export async function planPcDeepScanStep(params: {
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
     if (i > 0) {
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 150));
     }
     try {
       const interaction = await withTimeout(
@@ -1363,7 +1434,7 @@ export async function planPcDeepScanStep(params: {
           ? parsed.inspectedStationLabel.trim().slice(0, 64)
           : undefined;
 
-      const done = Boolean(parsed.done) || turn >= 16;
+      const done = Boolean(parsed.done);
       let nextAction: DesktopAction | null = null;
       if (!done && parsed.nextAction && typeof parsed.nextAction === 'object') {
         const sanitized = sanitizeDesktopAction(parsed.nextAction);

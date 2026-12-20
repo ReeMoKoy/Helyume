@@ -209,7 +209,7 @@ export function formatFriendlyApiError(err: unknown): string {
     normalized.includes('RESOURCE_EXHAUSTED') ||
     normalized.includes('Rate limit')
   ) {
-    return 'Model günlük/dakikalık istek sınırına ulaştı (429). Yedek modele geçiliyor; birazdan tekrar deneyebilirsiniz.';
+    return 'Tüm otomatik yedek modeller denendi ancak API anahtarının Google kota sınırına (429) ulaşıldı. Biraz bekleyin veya Google AI Studio üzerinden faturalandırmalı/yeni bir anahtar kullanın.';
   }
 
   if (normalized.includes('DEADLINE_EXCEEDED') || normalized.includes('AbortError')) {

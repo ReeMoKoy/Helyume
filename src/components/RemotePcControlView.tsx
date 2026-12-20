@@ -28,7 +28,6 @@ import {
 import {
   DEFAULT_AGENT_WS_URL,
   DEFAULT_OWNER_RESUME_DELAY_SEC,
-  DEFAULT_STEP_LIMIT,
   DELAY_OPTIONS,
   DESKTOP_AGENT_VERSION,
   PC_SCAN_STORAGE_KEY,
@@ -747,7 +746,7 @@ export function RemotePcControlView({
     speakNarrationThrottled('Bilgisayar ve açık uygulamalar taranıyor Efendim', 'scanning', true);
 
     try {
-      for (let turn = 1; turn <= 16; turn += 1) {
+      for (let turn = 1; runTokenRef.current === token; turn += 1) {
         const canContinue = await waitIfPausedOrOwner(token);
         if (!canContinue || runTokenRef.current !== token) return;
 
@@ -813,30 +812,23 @@ export function RemotePcControlView({
               (resp.status >= 500
                 ? 'Sunucu yanıtı gecikti, otomatik yeniden deneniyor.'
                 : `Tarama hatası (${resp.status})`);
-            const isRateLimit =
-              resp.status === 429 ||
-              lastScanErr.includes('429') ||
-              lastScanErr.includes('sınır');
             const shouldRetry =
-              !isRateLimit &&
-              (resp.status >= 500 ||
-                lastScanErr.includes('503') ||
-                lastScanErr.includes('yoğunluk') ||
-                lastScanErr.includes('aşıldı'));
+              resp.status >= 500 ||
+              lastScanErr.includes('503') ||
+              lastScanErr.includes('429') ||
+              lastScanErr.includes('yoğunluk') ||
+              lastScanErr.includes('aşıldı');
             if (!shouldRetry) {
               throw new Error(lastScanErr);
             }
           } catch (fetchErr) {
             lastScanErr =
               fetchErr instanceof Error ? fetchErr.message : 'Tarama ağ bağlantısı kesildi.';
-            if (lastScanErr.includes('429') || lastScanErr.includes('sınır')) {
-              throw new Error(lastScanErr);
-            }
           }
 
           if (attempt === 0) {
-            sendAgentStatus('Tarama bağlantısı yenileniyor...', 'scanning');
-            await sleep(900);
+            sendAgentStatus('Alternatif model deneniyor...', 'scanning');
+            await sleep(1200);
           }
         }
 
@@ -1014,7 +1006,7 @@ export function RemotePcControlView({
       speakNarrationThrottled('Hemen başlıyorum Efendim', 'working', true);
 
       try {
-        for (let turn = 1; turn <= DEFAULT_STEP_LIMIT; turn += 1) {
+        for (let turn = 1; runTokenRef.current === token; turn += 1) {
           const canContinue = await waitIfPausedOrOwner(token);
           if (!canContinue || runTokenRef.current !== token) return;
 
